@@ -10,5 +10,7 @@ return {
 	tt = require("@self/tt"),
 	skill = require("@self/skill"),
 	book = require("@self/book"),
+	pgn = require("@self/pgn"),
 	search = require("@self/search"),
+	uci = require("@self/uci"),
 }

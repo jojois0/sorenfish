@@ -10,6 +10,7 @@ A Stockfish 19-inspired chess engine written in pure Luau (`--!native`) with zer
 - **Tapered Evaluation**: Modular PeSTO middlegame/endgame material + piece-square tables, pawn structure (passed, isolated, doubled), bishop pair, open/semi-open/7th-rank rooks, king pawn shield, and endgame mop-up, with custom `evalfn` hook support.
 - **Optimized Search**: Iterative deepening negamax with alpha-beta pruning, aspiration windows, quiescence search with SEE pruning, Static Exchange Evaluation (SEE) capture ordering, 64-bit `bit32` Zobrist hashing, 16-byte packed `buffer` transposition table, MVV-LVA + killers + history move ordering, PVS, Null Move Pruning, Reverse Futility Pruning, Futility Pruning, LMR, check extensions, and clock-aware time management.
 - **Opening Book, MultiPV & Strength Limiting**: Lightweight Zobrist-indexed GM opening book (`usebook`), Stockfish-style MultiPV ranked lines, and strength limiting via `skilllevel` (`0–20`) or `limitstrength` + `elo` (`1320–3190`, clamped below `1320`) using Stockfish's cubic Elo curve and `pickbest` candidate noise.
+- **SAN, PGN & UCI Protocol**: Standard Algebraic Notation (`movetosan`, `santomove`), full PGN import/export (`frompgn`, `topgn` with headers, comments, variations, and custom FENs), pure-Luau UCI protocol module (`src/uci.luau`), and a Lune CLI entrypoint (`uci.luau`) for chess GUIs and Cutechess matches.
 
 ## Quick Start
 
@@ -35,6 +36,32 @@ sorenfish.board.makemove(pos, res.bestmove)
 print("fen:", sorenfish.fen.tofen(pos))
 print("state:", sorenfish.movegen.gamestate(pos))
 ```
+
+## SAN & PGN
+
+```lua
+--!native
+local sorenfish = require("./src")
+
+local pos = sorenfish.fen.fromfen(sorenfish.fen.startfen)
+local mv = sorenfish.pgn.santomove(pos, "Nf3")
+print(sorenfish.pgn.movetosan(pos, mv)) -- "Nf3"
+
+local game = sorenfish.pgn.frompgn("1. e4 e5 2. Qh5 Nc6 3. Bc4 Nf6 4. Qxf7# 1-0")
+print(sorenfish.movegen.gamestate(game.pos)) -- "checkmate"
+print(sorenfish.pgn.topgn(game.moves, { white = "player", black = "sorenfish" }))
+```
+
+## Running as a UCI Engine (Chess GUIs & Cutechess)
+
+With [Lune](https://lune-org.github.io/docs) installed, run `uci.luau` directly or configure it as the engine command in GUIs like En Croissant, Arena, BanksiaGUI, or Cutechess:
+
+```sh
+lune run uci.luau
+```
+
+Supported UCI options: `Hash` (`1–256` MB), `Clear Hash`, `MultiPV` (`1–64`), `Skill Level` (`0–20`), `UCI_LimitStrength` (`true`/`false`), `UCI_Elo` (`1320–3190`), and `OwnBook` (`true`/`false`).
+You can also drive the pure-Luau UCI handler directly in code without Lune stdio via `sorenfish.uci.newuci(outfn)` and `sorenfish.uci.handleline(state, line)`.
 
 ## Search Options
 
@@ -69,8 +96,11 @@ Pass an optional table to `sorenfish.search.search(pos, opts)`:
 - `src/tt.luau` — packed `buffer` transposition table
 - `src/skill.luau` — Stockfish cubic Elo curve and MultiPV `pickbest`
 - `src/book.luau` — Zobrist-indexed opening book
+- `src/pgn.luau` — SAN conversion and PGN import/export
 - `src/search.luau` — iterative deepening search, SEE, aspiration, pruning, MultiPV, clock management
+- `src/uci.luau` — pure-Luau UCI protocol handler
 - `src/init.luau` — module entrypoint
+- `uci.luau` — Lune CLI launcher for UCI GUIs and Cutechess
 
 ## Running Tests & Lint
 
@@ -81,6 +111,8 @@ lune run tests/perft.luau
 lune run tests/search.luau
 lune run tests/skill.luau
 lune run tests/m5.luau
+lune run tests/pgn.luau
+lune run tests/uci.luau
 selene src
 selene tests
 ```

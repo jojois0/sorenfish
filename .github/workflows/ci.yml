@@ -24,3 +24,5 @@ jobs:
           lune run tests/search.luau
           lune run tests/skill.luau
           lune run tests/m5.luau
+          lune run tests/pgn.luau
+          lune run tests/uci.luau
