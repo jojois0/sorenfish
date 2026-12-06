@@ -476,7 +476,7 @@ local function makenull(pos)
 	pos.side = bxor(pos.side, 24)
 	pos.ep = -1
 	pos.ephash = -1
-	pos.halfmove += 1
+	pos.halfmove = 0
 
 	local nextply = ply + 1
 	pos.ply = nextply

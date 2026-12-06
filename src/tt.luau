@@ -108,6 +108,11 @@ local function store(tbl, hlo, hhi, mv, sc, depth, bound, ply)
 	elseif stored <= -matethresh then
 		stored -= ply
 	end
+	if stored > 32000 then
+		stored = 32000
+	elseif stored < -32000 then
+		stored = -32000
+	end
 
 	writeu32(data, off, hhi)
 	writeu32(data, off + 4, hlo)

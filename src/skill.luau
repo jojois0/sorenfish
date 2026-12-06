@@ -63,7 +63,7 @@ end
 local defaultrng = newrng(bxor(os.time(), math.floor(os.clock() * 1000000)))
 
 local function clampelo(elo)
-	if elo < minelo then
+	if elo ~= elo or elo < minelo then
 		return minelo
 	end
 	if elo > maxelo then
@@ -98,7 +98,7 @@ local function configure(opts)
 		pickdepth = 1 + math.floor(level)
 	elseif cfg.skilllevel ~= nil then
 		level = cfg.skilllevel
-		if level < minlevel then
+		if level ~= level or level < minlevel then
 			level = minlevel
 		elseif level > maxlevel then
 			level = maxlevel

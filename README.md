@@ -1,13 +1,15 @@
 # sorenfish
 
+[![CI](https://github.com/jojois0/sorenfish/actions/workflows/ci.yml/badge.svg)](https://github.com/jojois0/sorenfish/actions/workflows/ci.yml)
+
 A Stockfish 19-inspired chess engine written in pure Luau (`--!native`) with zero external dependencies and no Roblox service/instance requirements. Works out of the box in Lune and Roblox Luau.
 
 ## Features
 
 - **0x88 Board & Legal Movegen**: `buffer`-backed 0x88 board, O(1) piece lists, strict 6-field FEN import/export, direct legal move generation (castling, en passant with horizontal-pin checks, promotions, checkmate, stalemate, 50-move rule, threefold repetition), verified against exact perft counts.
-- **Tapered Evaluation**: Modular PeSTO middlegame/endgame material + piece-square tables with custom `evalfn` hook support.
-- **Optimized Search**: Iterative deepening negamax with alpha-beta pruning, quiescence search, 64-bit `bit32` Zobrist hashing, 16-byte packed `buffer` transposition table, MVV-LVA + killers + history move ordering, PVS, Null Move Pruning, LMR, check extensions, and strict time/node/depth budgeting.
-- **MultiPV & Strength Limiting**: Stockfish-style MultiPV ranked lines and strength limiting via `skilllevel` (`0–20`) or `limitstrength` + `elo` (`1320–3190`, clamped below `1320`) using Stockfish's cubic Elo curve and `pickbest` candidate noise.
+- **Tapered Evaluation**: Modular PeSTO middlegame/endgame material + piece-square tables, pawn structure (passed, isolated, doubled), bishop pair, open/semi-open/7th-rank rooks, king pawn shield, and endgame mop-up, with custom `evalfn` hook support.
+- **Optimized Search**: Iterative deepening negamax with alpha-beta pruning, aspiration windows, quiescence search with SEE pruning, Static Exchange Evaluation (SEE) capture ordering, 64-bit `bit32` Zobrist hashing, 16-byte packed `buffer` transposition table, MVV-LVA + killers + history move ordering, PVS, Null Move Pruning, Reverse Futility Pruning, Futility Pruning, LMR, check extensions, and clock-aware time management.
+- **Opening Book, MultiPV & Strength Limiting**: Lightweight Zobrist-indexed GM opening book (`usebook`), Stockfish-style MultiPV ranked lines, and strength limiting via `skilllevel` (`0–20`) or `limitstrength` + `elo` (`1320–3190`, clamped below `1320`) using Stockfish's cubic Elo curve and `pickbest` candidate noise.
 
 ## Quick Start
 
@@ -43,6 +45,10 @@ Pass an optional table to `sorenfish.search.search(pos, opts)`:
 | `maxdepth` | number | `6` (or `64` if timed) | Maximum search depth |
 | `maxtime` | number | `5.0` (if no limit set) | Time budget in seconds |
 | `maxnodes` | number | `nil` | Node budget |
+| `wtime` / `btime` | number | `nil` | Remaining clock time in seconds for White / Black |
+| `winc` / `binc` | number | `0` | Clock increment in seconds for White / Black |
+| `movestogo` | number | `30` | Expected moves remaining for clock allocation |
+| `usebook` | boolean | `false` | Probe built-in Zobrist opening book before searching |
 | `multipv` | number | `1` (`>= 4` when limited) | Number of ranked candidate lines to return in `res.lines` |
 | `skilllevel` | number | `20` | `20` = unlimited full search; `0–19` pick at `depth = level + 1` |
 | `limitstrength` | boolean | `false` | Enables Elo limiting (takes precedence over `skilllevel`) |
@@ -62,7 +68,8 @@ Pass an optional table to `sorenfish.search.search(pos, opts)`:
 - `src/eval.luau` — tapered PeSTO evaluation
 - `src/tt.luau` — packed `buffer` transposition table
 - `src/skill.luau` — Stockfish cubic Elo curve and MultiPV `pickbest`
-- `src/search.luau` — iterative deepening search, quiescence, MultiPV
+- `src/book.luau` — Zobrist-indexed opening book
+- `src/search.luau` — iterative deepening search, SEE, aspiration, pruning, MultiPV, clock management
 - `src/init.luau` — module entrypoint
 
 ## Running Tests & Lint
@@ -73,6 +80,7 @@ Requires [Lune](https://lune-org.github.io/docs) (and optionally [Selene](https:
 lune run tests/perft.luau
 lune run tests/search.luau
 lune run tests/skill.luau
+lune run tests/m5.luau
 selene src
 selene tests
 ```

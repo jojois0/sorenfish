@@ -6,16 +6,31 @@ local movegen = require("./movegen")
 local eval = require("./eval")
 local tt = require("./tt")
 local skill = require("./skill")
+local book = require("./book")
 
 local band = bit32.band
+local bxor = bit32.bxor
 local lshift = bit32.lshift
 local rshift = bit32.rshift
 local readu8 = buffer.readu8
+local writeu8 = buffer.writeu8
 local readi32 = buffer.readi32
 local writei32 = buffer.writei32
 
 local pawn = const.pawn
+local knight = const.knight
+local bishop = const.bishop
+local rook = const.rook
+local queen = const.queen
+local king = const.king
+local white = const.white
+local wpawn = const.wpawn
+local bpawn = const.bpawn
 local flagep = const.flagep
+local knightdirs = const.knightdirs
+local kingdirs = const.kingdirs
+local bishopdirs = const.bishopdirs
+local rookdirs = const.rookdirs
 local movefrom = const.movefrom
 local moveto = const.moveto
 local moveflag = const.moveflag
@@ -46,6 +61,7 @@ local matethresh = 29000
 local maxply = 64
 
 local mvvval = { 100, 320, 330, 500, 900, 10000 }
+local seeval = { 100, 320, 330, 500, 900, 20000 }
 local promobonus = { 200, 300, 500, 900 }
 
 local movelists = table.create(maxply + 2)
@@ -57,6 +73,9 @@ local killer2 = table.create(maxply + 2, 0)
 local prevpv = table.create(maxply + 2, 0)
 local rootmoves = table.create(256, 0)
 local histbuf = buffer.create(2 * 4096 * 4)
+local seegain = table.create(32, 0)
+local seeremsq = table.create(32, 0)
+local seerempc = table.create(32, 0)
 
 for i = 1, maxply + 2 do
 	movelists[i] = table.create(256, 0)
@@ -85,11 +104,199 @@ local function checklimits()
 		stopped = true
 		return true
 	end
-	if deadline and band(nodes, 1023) == 0 and os.clock() >= deadline then
+	if deadline and band(nodes, 511) == 0 and os.clock() >= deadline then
 		stopped = true
 		return true
 	end
 	return false
+end
+
+local function smallestattacker(brd, sq, side)
+	if side == white then
+		local s1 = sq - 17
+		if band(s1, 0x88) == 0 and readu8(brd, s1) == wpawn then
+			return s1, pawn
+		end
+		local s2 = sq - 15
+		if band(s2, 0x88) == 0 and readu8(brd, s2) == wpawn then
+			return s2, pawn
+		end
+	else
+		local s1 = sq + 17
+		if band(s1, 0x88) == 0 and readu8(brd, s1) == bpawn then
+			return s1, pawn
+		end
+		local s2 = sq + 15
+		if band(s2, 0x88) == 0 and readu8(brd, s2) == bpawn then
+			return s2, pawn
+		end
+	end
+
+	local aknight = side + knight
+	for i = 1, 8 do
+		local s = sq + knightdirs[i]
+		if band(s, 0x88) == 0 and readu8(brd, s) == aknight then
+			return s, knight
+		end
+	end
+
+	local abishop = side + bishop
+	local arook = side + rook
+	local aqueen = side + queen
+	local qsq = -1
+
+	for i = 1, 4 do
+		local dir = bishopdirs[i]
+		local s = sq + dir
+		while band(s, 0x88) == 0 do
+			local pc = readu8(brd, s)
+			if pc ~= 0 then
+				if pc == abishop then
+					return s, bishop
+				end
+				if pc == aqueen and qsq < 0 then
+					qsq = s
+				end
+				break
+			end
+			s += dir
+		end
+	end
+
+	for i = 1, 4 do
+		local dir = rookdirs[i]
+		local s = sq + dir
+		while band(s, 0x88) == 0 do
+			local pc = readu8(brd, s)
+			if pc ~= 0 then
+				if pc == arook then
+					return s, rook
+				end
+				if pc == aqueen and qsq < 0 then
+					qsq = s
+				end
+				break
+			end
+			s += dir
+		end
+	end
+
+	if qsq >= 0 then
+		return qsq, queen
+	end
+
+	local aking = side + king
+	for i = 1, 8 do
+		local s = sq + kingdirs[i]
+		if band(s, 0x88) == 0 and readu8(brd, s) == aking then
+			return s, king
+		end
+	end
+
+	return -1, 0
+end
+
+local function see(pos, mv)
+	local brd = pos.board
+	local from = movefrom(mv)
+	local to = moveto(mv)
+	local flag = moveflag(mv)
+	local attpc = readu8(brd, from)
+	local attpt = band(attpc, 7)
+	local iscap = band(flag, 4) ~= 0
+	local ispromo = band(flag, 8) ~= 0
+
+	local capval = 0
+	local epsq = -1
+	local eppc = 0
+	if flag == flagep then
+		capval = seeval[pawn]
+		epsq = if pos.side == white then to - 16 else to + 16
+		eppc = readu8(brd, epsq)
+	elseif iscap then
+		local vpt = band(readu8(brd, to), 7)
+		if vpt > 0 then
+			capval = seeval[vpt]
+		end
+	end
+
+	if ispromo then
+		local promopt = band(flag, 3) + 2
+		capval += seeval[promopt] - seeval[pawn]
+		attpt = promopt
+	end
+
+	seegain[1] = capval
+
+	local rcnt = 1
+	seeremsq[1] = from
+	seerempc[1] = attpc
+	writeu8(brd, from, 0)
+	if epsq >= 0 then
+		rcnt = 2
+		seeremsq[2] = epsq
+		seerempc[2] = eppc
+		writeu8(brd, epsq, 0)
+	end
+
+	local d = 1
+	local curside = bxor(pos.side, 24)
+	local ontarget = attpt
+
+	while d < 32 do
+		local asq, apt = smallestattacker(brd, to, curside)
+		if asq < 0 then
+			break
+		end
+		d += 1
+		seegain[d] = seeval[ontarget] - seegain[d - 1]
+		rcnt += 1
+		seeremsq[rcnt] = asq
+		seerempc[rcnt] = readu8(brd, asq)
+		writeu8(brd, asq, 0)
+		ontarget = apt
+		curside = bxor(curside, 24)
+	end
+
+	for i = rcnt, 1, -1 do
+		writeu8(brd, seeremsq[i], seerempc[i])
+	end
+
+	while d > 1 do
+		d -= 1
+		seegain[d] = -math.max(-seegain[d], seegain[d + 1])
+	end
+
+	return seegain[1]
+end
+
+local function allocatetime(pos, cfg)
+	local mytime = if pos.side == white then cfg.wtime else cfg.btime
+	if mytime == nil then
+		return nil, nil
+	end
+	if mytime <= 0 then
+		return 0.005, 0.005
+	end
+	local myinc = if pos.side == white then (cfg.winc or 0) else (cfg.binc or 0)
+	if myinc < 0 then
+		myinc = 0
+	end
+	local mtg = cfg.movestogo or 30
+	if mtg < 1 then
+		mtg = 1
+	end
+	local reserve = math.min(0.02, mytime * 0.1)
+	local maxsafe = math.max(0.005, mytime - reserve)
+	local soft = mytime / mtg + myinc * 0.75
+	if soft > maxsafe * 0.6 then
+		soft = maxsafe * 0.6
+	end
+	local hard = math.min(maxsafe, soft * 2.5)
+	if hard < soft then
+		hard = soft
+	end
+	return soft, hard
 end
 
 local function scoremoves(pos, moves, scores, n, pvmove, ttmove, idx)
@@ -113,7 +320,12 @@ local function scoremoves(pos, moves, scores, n, pvmove, ttmove, idx)
 				if iscap then
 					local victim = if flag == flagep then pawn else band(readu8(brd, moveto(mv)), 7)
 					local attacker = band(readu8(brd, movefrom(mv)), 7)
-					s += 1000000 + mvvval[victim] * 16 - attacker
+					local mvv = mvvval[victim] * 16 - attacker
+					if useopt and not ispromo and attacker > victim and see(pos, mv) < 0 then
+						s = -100000 + mvv
+					else
+						s = 1000000 + mvv
+					end
 				end
 				if ispromo then
 					s += 950000 + promobonus[band(flag, 3) + 1]
@@ -232,6 +444,12 @@ local function qsearch(pos, alpha, beta, ply)
 
 	for i = 1, n do
 		local mv = pickmove(moves, scores, i, n)
+		if useopt and not check then
+			local flag = moveflag(mv)
+			if band(flag, 8) == 0 and scores[i] < 0 then
+				break
+			end
+		end
 		makemove(pos, mv)
 		local sc = -qsearch(pos, -beta, -alpha, ply + 1)
 		unmakemove(pos, mv)
@@ -262,6 +480,9 @@ local function qsearch(pos, alpha, beta, ply)
 end
 
 local function negamax(pos, depth, alpha, beta, ply, allownull)
+	local pvhere = followpv
+	followpv = false
+
 	local idx = ply + 1
 	pvlen[idx] = 0
 
@@ -308,25 +529,32 @@ local function negamax(pos, depth, alpha, beta, ply, allownull)
 	nodes += 1
 
 	local check = incheck(pos)
+	local canfut = false
 
-	if useopt and not ispv and not check and allownull and depth >= 3 and beta < matethresh and hasnonpawn(pos, pos.side) then
-		local red = if depth >= 6 then 3 else 2
-		makenull(pos)
-		local nsc = -negamax(pos, depth - 1 - red, -beta, -beta + 1, ply + 1, false)
-		unmakenull(pos)
-		if stopped then
-			return 0
+	if useopt and not ispv and not check and math.abs(beta) < matethresh then
+		local staticeval = evalfn(pos)
+		if depth <= 3 and staticeval - 120 * depth >= beta then
+			return staticeval
 		end
-		if nsc >= beta then
-			if nsc >= matethresh then
-				return beta
+		if allownull and depth >= 3 and staticeval >= beta and hasnonpawn(pos, pos.side) then
+			local red = if depth >= 6 then 3 else 2
+			makenull(pos)
+			local nsc = -negamax(pos, depth - 1 - red, -beta, -beta + 1, ply + 1, false)
+			unmakenull(pos)
+			if stopped then
+				return 0
 			end
-			return nsc
+			if nsc >= beta then
+				if nsc >= matethresh then
+					return beta
+				end
+				return nsc
+			end
+		end
+		if depth <= 2 and math.abs(alpha) < matethresh and staticeval + 150 * depth <= alpha then
+			canfut = true
 		end
 	end
-
-	local pvhere = followpv
-	followpv = false
 
 	local moves = movelists[idx]
 	local scores = scorelists[idx]
@@ -357,12 +585,19 @@ local function negamax(pos, depth, alpha, beta, ply, allownull)
 		end
 
 		makemove(pos, mv)
+		local givescheck = if useopt then incheck(pos) else false
+		if canfut and i > 1 and isquiet and mv ~= k1 and mv ~= k2 and not givescheck then
+			unmakemove(pos, mv)
+			followpv = false
+			continue
+		end
+
 		local sc
 		if i == 1 or not useopt then
 			sc = -negamax(pos, newdepth, -beta, -alpha, ply + 1, true)
 		else
 			local didlmr = false
-			if depth >= 3 and i >= 4 and not check and isquiet and mv ~= k1 and mv ~= k2 and not incheck(pos) then
+			if depth >= 3 and i >= 4 and not check and isquiet and mv ~= k1 and mv ~= k2 and not givescheck then
 				local lmr = if depth >= 5 and i >= 8 then 2 else 1
 				local rdepth = newdepth - lmr
 				if rdepth < 1 then
@@ -391,15 +626,6 @@ local function negamax(pos, depth, alpha, beta, ply, allownull)
 			bestmove = mv
 			if sc > alpha then
 				alpha = sc
-				local row = pvtable[idx]
-				local childrow = pvtable[idx + 1]
-				local clen = pvlen[idx + 1]
-				row[1] = mv
-				for k = 1, clen do
-					row[k + 1] = childrow[k]
-				end
-				pvlen[idx] = clen + 1
-
 				if alpha >= beta then
 					if isquiet then
 						if killer1[idx] ~= mv then
@@ -421,6 +647,15 @@ local function negamax(pos, depth, alpha, beta, ply, allownull)
 					end
 					return bestscore
 				end
+
+				local row = pvtable[idx]
+				local childrow = pvtable[idx + 1]
+				local clen = pvlen[idx + 1]
+				row[1] = mv
+				for k = 1, clen do
+					row[k + 1] = childrow[k]
+				end
+				pvlen[idx] = clen + 1
 			end
 		end
 	end
@@ -433,8 +668,11 @@ local function negamax(pos, depth, alpha, beta, ply, allownull)
 	return bestscore
 end
 
-local function searchroot(pos, depth, rootcount, excluded, ttmove)
+local function searchroot(pos, depth, rootcount, excluded, ttmove, alpha, beta)
+	local pvhere = followpv
+	followpv = false
 	pvlen[1] = 0
+
 	if stopped or checklimits() then
 		return 0, 0
 	end
@@ -456,17 +694,12 @@ local function searchroot(pos, depth, rootcount, excluded, ttmove)
 		return 0, 0
 	end
 
-	local pvhere = followpv
-	followpv = false
 	local pvmove = if pvhere and prevpvlen > 0 then prevpv[1] else 0
-
 	scoremoves(pos, moves, scores, n, pvmove, ttmove, 1)
 
 	local check = incheck(pos)
 	local ext = if useopt and check then 1 else 0
 	local newdepth = depth - 1 + ext
-	local alpha = -infscore
-	local beta = infscore
 	local bestscore = -infscore
 	local bestmove = moves[1]
 
@@ -482,7 +715,7 @@ local function searchroot(pos, depth, rootcount, excluded, ttmove)
 			sc = -negamax(pos, newdepth, -beta, -alpha, 1, true)
 		else
 			sc = -negamax(pos, newdepth, -alpha - 1, -alpha, 1, true)
-			if sc > alpha and not stopped then
+			if sc > alpha and sc < beta and not stopped then
 				sc = -negamax(pos, newdepth, -beta, -alpha, 1, true)
 			end
 		end
@@ -506,6 +739,9 @@ local function searchroot(pos, depth, rootcount, excluded, ttmove)
 				row[k + 1] = childrow[k]
 			end
 			pvlen[1] = clen + 1
+			if alpha >= beta then
+				break
+			end
 		end
 	end
 
@@ -527,9 +763,21 @@ end
 local function search(pos, opts)
 	local cfg = opts or {}
 	local sk = skill.configure(cfg)
-	local haslimit = cfg.maxdepth ~= nil or cfg.maxtime ~= nil or cfg.maxnodes ~= nil
+	local softalloc, hardalloc = allocatetime(pos, cfg)
+	local hasclock = hardalloc ~= nil
+	local haslimit = cfg.maxdepth ~= nil or cfg.maxtime ~= nil or cfg.maxnodes ~= nil or hasclock
+
 	local maxdepth
 	local maxtime = cfg.maxtime
+	if hasclock then
+		if maxtime == nil or hardalloc < maxtime then
+			maxtime = hardalloc
+		end
+		if cfg.maxtime ~= nil and softalloc > cfg.maxtime then
+			softalloc = cfg.maxtime
+		end
+	end
+
 	if sk.enabled then
 		maxdepth = if cfg.maxdepth ~= nil then math.min(cfg.maxdepth, sk.pickdepth) else sk.pickdepth
 		if maxtime == nil and cfg.maxnodes == nil then
@@ -557,6 +805,7 @@ local function search(pos, opts)
 	stopped = false
 	maxnodes = cfg.maxnodes
 	deadline = if maxtime then t0 + maxtime else nil
+	local softdeadline = if softalloc then t0 + softalloc else nil
 	evalfn = cfg.evalfn or eval.evaluate
 	followpv = false
 	prevpvlen = 0
@@ -581,7 +830,27 @@ local function search(pos, opts)
 			lines = {},
 			stopped = false,
 			skilllevel = sk.level,
+			frombook = false,
 		}
+	end
+
+	if cfg.usebook and (cfg.multipv == nil or cfg.multipv <= 1) then
+		local bmv = book.probe(pos, cfg.seed)
+		if bmv ~= 0 then
+			local bentry = { move = bmv, score = 0, pv = { bmv }, depth = 0 }
+			return {
+				bestmove = bmv,
+				score = 0,
+				depth = 0,
+				nodes = 0,
+				elapsed = os.clock() - t0,
+				pv = { bmv },
+				lines = { bentry },
+				stopped = false,
+				skilllevel = sk.level,
+				frombook = true,
+			}
+		end
 	end
 
 	local reqpv = cfg.multipv or 1
@@ -607,6 +876,7 @@ local function search(pos, opts)
 	end
 
 	local completeddepth = 0
+	local prevscore = 0
 	local excluded = {}
 
 	for depth = 1, maxdepth do
@@ -620,7 +890,6 @@ local function search(pos, opts)
 			for k = 1, prevpvlen do
 				prevpv[k] = pl[k]
 			end
-			followpv = prevpvlen > 0
 
 			local rttmove = 0
 			if activett and pvidx == 1 then
@@ -630,7 +899,33 @@ local function search(pos, opts)
 				end
 			end
 
-			local mv, sc = searchroot(pos, depth, rootcount, excluded, rttmove)
+			local mv, sc
+			if numpv == 1 and useopt and depth >= 4 and math.abs(prevscore) < matethresh then
+				local delta = 35
+				local aspalpha = prevscore - delta
+				local aspbeta = prevscore + delta
+				while true do
+					followpv = prevpvlen > 0
+					mv, sc = searchroot(pos, depth, rootcount, excluded, rttmove, aspalpha, aspbeta)
+					if stopped or mv == 0 then
+						break
+					end
+					if sc <= aspalpha then
+						aspbeta = math.floor((aspalpha + aspbeta) / 2)
+						delta *= 3
+						aspalpha = if delta >= 600 then -infscore else sc - delta
+					elseif sc >= aspbeta then
+						delta *= 3
+						aspbeta = if delta >= 600 then infscore else sc + delta
+					else
+						break
+					end
+				end
+			else
+				followpv = prevpvlen > 0
+				mv, sc = searchroot(pos, depth, rootcount, excluded, rttmove, -infscore, infscore)
+			end
+
 			if stopped or mv == 0 then
 				aborted = true
 				break
@@ -668,6 +963,7 @@ local function search(pos, opts)
 		sortlines(depthlines)
 		lines = depthlines
 		completeddepth = depth
+		prevscore = lines[1].score
 		for i = 1, numpv do
 			prevlines[i] = lines[i].pv
 		end
@@ -688,8 +984,12 @@ local function search(pos, opts)
 			stopped = true
 			break
 		end
-		if deadline and os.clock() >= deadline then
+		local now = os.clock()
+		if deadline and now >= deadline then
 			stopped = true
+			break
+		end
+		if softdeadline and now >= softdeadline then
 			break
 		end
 	end
@@ -705,6 +1005,7 @@ local function search(pos, opts)
 		lines = lines,
 		stopped = stopped,
 		skilllevel = sk.level,
+		frombook = false,
 	}
 end
 
@@ -713,5 +1014,7 @@ return {
 	matescore = matescore,
 	matethresh = matethresh,
 	cleartt = cleartt,
+	see = see,
+	allocatetime = allocatetime,
 	search = search,
 }

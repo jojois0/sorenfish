@@ -9,5 +9,6 @@ return {
 	eval = require("@self/eval"),
 	tt = require("@self/tt"),
 	skill = require("@self/skill"),
+	book = require("@self/book"),
 	search = require("@self/search"),
 }
