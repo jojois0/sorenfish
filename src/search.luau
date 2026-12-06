@@ -1,0 +1,717 @@
+--!native
+
+local const = require("./const")
+local board = require("./board")
+local movegen = require("./movegen")
+local eval = require("./eval")
+local tt = require("./tt")
+local skill = require("./skill")
+
+local band = bit32.band
+local lshift = bit32.lshift
+local rshift = bit32.rshift
+local readu8 = buffer.readu8
+local readi32 = buffer.readi32
+local writei32 = buffer.writei32
+
+local pawn = const.pawn
+local flagep = const.flagep
+local movefrom = const.movefrom
+local moveto = const.moveto
+local moveflag = const.moveflag
+local sqto64 = const.sqto64
+
+local makemove = board.makemove
+local unmakemove = board.unmakemove
+local makenull = board.makenull
+local unmakenull = board.unmakenull
+local hasnonpawn = board.hasnonpawn
+local incheck = board.incheck
+local repcount = board.repcount
+local isdraw50 = board.isdraw50
+
+local genlegal = movegen.genlegal
+local gencaptures = movegen.gencaptures
+local haslegalmove = movegen.haslegalmove
+
+local boundexact = tt.boundexact
+local boundlower = tt.boundlower
+local boundupper = tt.boundupper
+local ttprobe = tt.probe
+local ttstore = tt.store
+
+local infscore = 32000
+local matescore = 30000
+local matethresh = 29000
+local maxply = 64
+
+local mvvval = { 100, 320, 330, 500, 900, 10000 }
+local promobonus = { 200, 300, 500, 900 }
+
+local movelists = table.create(maxply + 2)
+local scorelists = table.create(maxply + 2)
+local pvtable = table.create(maxply + 2)
+local pvlen = table.create(maxply + 2, 0)
+local killer1 = table.create(maxply + 2, 0)
+local killer2 = table.create(maxply + 2, 0)
+local prevpv = table.create(maxply + 2, 0)
+local rootmoves = table.create(256, 0)
+local histbuf = buffer.create(2 * 4096 * 4)
+
+for i = 1, maxply + 2 do
+	movelists[i] = table.create(256, 0)
+	scorelists[i] = table.create(256, 0)
+	pvtable[i] = table.create(maxply + 2, 0)
+end
+
+local defaulttt = tt.newtt(4)
+
+local nodes = 0
+local stopped = false
+local maxnodes = nil
+local deadline = nil
+local evalfn = eval.evaluate
+local activett = nil
+local useopt = true
+local followpv = false
+local prevpvlen = 0
+
+local function cleartt()
+	tt.clear(defaulttt)
+end
+
+local function checklimits()
+	if maxnodes and nodes >= maxnodes then
+		stopped = true
+		return true
+	end
+	if deadline and band(nodes, 1023) == 0 and os.clock() >= deadline then
+		stopped = true
+		return true
+	end
+	return false
+end
+
+local function scoremoves(pos, moves, scores, n, pvmove, ttmove, idx)
+	local brd = pos.board
+	local k1 = killer1[idx]
+	local k2 = killer2[idx]
+	local sidebase = (rshift(pos.side, 3) - 1) * 4096
+
+	for i = 1, n do
+		local mv = moves[i]
+		if mv == pvmove and pvmove ~= 0 then
+			scores[i] = 2000000
+		elseif mv == ttmove and ttmove ~= 0 then
+			scores[i] = 1500000
+		else
+			local flag = moveflag(mv)
+			local iscap = band(flag, 4) ~= 0
+			local ispromo = band(flag, 8) ~= 0
+			if iscap or ispromo then
+				local s = 0
+				if iscap then
+					local victim = if flag == flagep then pawn else band(readu8(brd, moveto(mv)), 7)
+					local attacker = band(readu8(brd, movefrom(mv)), 7)
+					s += 1000000 + mvvval[victim] * 16 - attacker
+				end
+				if ispromo then
+					s += 950000 + promobonus[band(flag, 3) + 1]
+				end
+				scores[i] = s
+			elseif mv == k1 then
+				scores[i] = 900000
+			elseif mv == k2 then
+				scores[i] = 890000
+			elseif useopt then
+				local hoff = lshift(sidebase + sqto64(movefrom(mv)) * 64 + sqto64(moveto(mv)), 2)
+				scores[i] = readi32(histbuf, hoff)
+			else
+				scores[i] = 0
+			end
+		end
+	end
+end
+
+local function pickmove(moves, scores, startidx, n)
+	local bestidx = startidx
+	local bestsc = scores[startidx]
+	for i = startidx + 1, n do
+		local sc = scores[i]
+		if sc > bestsc then
+			bestsc = sc
+			bestidx = i
+		end
+	end
+	if bestidx ~= startidx then
+		local tmpm = moves[startidx]
+		moves[startidx] = moves[bestidx]
+		moves[bestidx] = tmpm
+		local tmps = scores[startidx]
+		scores[startidx] = scores[bestidx]
+		scores[bestidx] = tmps
+	end
+	return moves[startidx]
+end
+
+local function qsearch(pos, alpha, beta, ply)
+	if stopped or checklimits() then
+		return 0
+	end
+
+	nodes += 1
+
+	if ply > 0 then
+		if repcount(pos) >= 2 then
+			return 0
+		end
+		if isdraw50(pos) then
+			if incheck(pos) and not haslegalmove(pos) then
+				return -matescore + ply
+			end
+			return 0
+		end
+	end
+
+	if ply >= maxply then
+		return evalfn(pos)
+	end
+
+	local ispv = (beta - alpha) > 1
+	local origalpha = alpha
+	local ttmove = 0
+
+	if activett and ply > 0 then
+		local hit, hmv, hsc, hdepth, hbound = ttprobe(activett, pos.hashlo, pos.hashhi, ply)
+		if hit then
+			ttmove = hmv
+			if not ispv and hdepth >= 0 then
+				if hbound == boundexact then
+					return hsc
+				elseif hbound == boundlower and hsc >= beta then
+					return hsc
+				elseif hbound == boundupper and hsc <= alpha then
+					return hsc
+				end
+			end
+		end
+	end
+
+	local idx = ply + 1
+	local moves = movelists[idx]
+	local scores = scorelists[idx]
+	local check = incheck(pos)
+	local bestscore = -infscore
+	local bestmove = 0
+	local n
+
+	if check then
+		n = genlegal(pos, moves)
+		if n == 0 then
+			return -matescore + ply
+		end
+	else
+		local standpat = evalfn(pos)
+		bestscore = standpat
+		if standpat >= beta then
+			if activett and ply > 0 then
+				ttstore(activett, pos.hashlo, pos.hashhi, 0, standpat, 0, boundlower, ply)
+			end
+			return standpat
+		end
+		if standpat > alpha then
+			alpha = standpat
+		end
+		n = gencaptures(pos, moves)
+		if n == 0 then
+			return standpat
+		end
+	end
+
+	scoremoves(pos, moves, scores, n, 0, ttmove, idx)
+
+	for i = 1, n do
+		local mv = pickmove(moves, scores, i, n)
+		makemove(pos, mv)
+		local sc = -qsearch(pos, -beta, -alpha, ply + 1)
+		unmakemove(pos, mv)
+		if stopped then
+			return 0
+		end
+		if sc > bestscore then
+			bestscore = sc
+			bestmove = mv
+			if sc > alpha then
+				alpha = sc
+				if alpha >= beta then
+					if activett and ply > 0 then
+						ttstore(activett, pos.hashlo, pos.hashhi, bestmove, bestscore, 0, boundlower, ply)
+					end
+					return bestscore
+				end
+			end
+		end
+	end
+
+	if activett and ply > 0 then
+		local bound = if bestscore > origalpha then boundexact else boundupper
+		ttstore(activett, pos.hashlo, pos.hashhi, bestmove, bestscore, 0, bound, ply)
+	end
+
+	return bestscore
+end
+
+local function negamax(pos, depth, alpha, beta, ply, allownull)
+	local idx = ply + 1
+	pvlen[idx] = 0
+
+	if stopped or checklimits() then
+		return 0
+	end
+
+	if ply > 0 then
+		if repcount(pos) >= 2 then
+			return 0
+		end
+		if isdraw50(pos) then
+			if incheck(pos) and not haslegalmove(pos) then
+				return -matescore + ply
+			end
+			return 0
+		end
+	end
+
+	if depth <= 0 or ply >= maxply then
+		return qsearch(pos, alpha, beta, ply)
+	end
+
+	local ispv = (beta - alpha) > 1
+	local origalpha = alpha
+	local ttmove = 0
+
+	if activett and ply > 0 then
+		local hit, hmv, hsc, hdepth, hbound = ttprobe(activett, pos.hashlo, pos.hashhi, ply)
+		if hit then
+			ttmove = hmv
+			if not ispv and hdepth >= depth then
+				if hbound == boundexact then
+					return hsc
+				elseif hbound == boundlower and hsc >= beta then
+					return hsc
+				elseif hbound == boundupper and hsc <= alpha then
+					return hsc
+				end
+			end
+		end
+	end
+
+	nodes += 1
+
+	local check = incheck(pos)
+
+	if useopt and not ispv and not check and allownull and depth >= 3 and beta < matethresh and hasnonpawn(pos, pos.side) then
+		local red = if depth >= 6 then 3 else 2
+		makenull(pos)
+		local nsc = -negamax(pos, depth - 1 - red, -beta, -beta + 1, ply + 1, false)
+		unmakenull(pos)
+		if stopped then
+			return 0
+		end
+		if nsc >= beta then
+			if nsc >= matethresh then
+				return beta
+			end
+			return nsc
+		end
+	end
+
+	local pvhere = followpv
+	followpv = false
+
+	local moves = movelists[idx]
+	local scores = scorelists[idx]
+	local n = genlegal(pos, moves)
+
+	if n == 0 then
+		if check then
+			return -matescore + ply
+		end
+		return 0
+	end
+
+	local pvmove = if pvhere and ply < prevpvlen then prevpv[idx] else 0
+	scoremoves(pos, moves, scores, n, pvmove, ttmove, idx)
+
+	local ext = if useopt and check and ply < 24 then 1 else 0
+	local newdepth = depth - 1 + ext
+	local k1 = killer1[idx]
+	local k2 = killer2[idx]
+	local bestscore = -infscore
+	local bestmove = 0
+
+	for i = 1, n do
+		local mv = pickmove(moves, scores, i, n)
+		local isquiet = band(moveflag(mv), 12) == 0
+		if mv == pvmove and pvmove ~= 0 then
+			followpv = true
+		end
+
+		makemove(pos, mv)
+		local sc
+		if i == 1 or not useopt then
+			sc = -negamax(pos, newdepth, -beta, -alpha, ply + 1, true)
+		else
+			local didlmr = false
+			if depth >= 3 and i >= 4 and not check and isquiet and mv ~= k1 and mv ~= k2 and not incheck(pos) then
+				local lmr = if depth >= 5 and i >= 8 then 2 else 1
+				local rdepth = newdepth - lmr
+				if rdepth < 1 then
+					rdepth = 1
+				end
+				didlmr = true
+				sc = -negamax(pos, rdepth, -alpha - 1, -alpha, ply + 1, true)
+			else
+				sc = -negamax(pos, newdepth, -alpha - 1, -alpha, ply + 1, true)
+			end
+			if didlmr and sc > alpha and not stopped then
+				sc = -negamax(pos, newdepth, -alpha - 1, -alpha, ply + 1, true)
+			end
+			if sc > alpha and sc < beta and not stopped then
+				sc = -negamax(pos, newdepth, -beta, -alpha, ply + 1, true)
+			end
+		end
+		unmakemove(pos, mv)
+
+		if stopped then
+			return 0
+		end
+
+		if sc > bestscore then
+			bestscore = sc
+			bestmove = mv
+			if sc > alpha then
+				alpha = sc
+				local row = pvtable[idx]
+				local childrow = pvtable[idx + 1]
+				local clen = pvlen[idx + 1]
+				row[1] = mv
+				for k = 1, clen do
+					row[k + 1] = childrow[k]
+				end
+				pvlen[idx] = clen + 1
+
+				if alpha >= beta then
+					if isquiet then
+						if killer1[idx] ~= mv then
+							killer2[idx] = killer1[idx]
+							killer1[idx] = mv
+						end
+						if useopt then
+							local sidebase = (rshift(pos.side, 3) - 1) * 4096
+							local hoff = lshift(sidebase + sqto64(movefrom(mv)) * 64 + sqto64(moveto(mv)), 2)
+							local hval = readi32(histbuf, hoff) + depth * depth
+							if hval > 400000 then
+								hval = 400000
+							end
+							writei32(histbuf, hoff, hval)
+						end
+					end
+					if activett then
+						ttstore(activett, pos.hashlo, pos.hashhi, bestmove, bestscore, depth, boundlower, ply)
+					end
+					return bestscore
+				end
+			end
+		end
+	end
+
+	if activett then
+		local bound = if bestscore > origalpha then boundexact else boundupper
+		ttstore(activett, pos.hashlo, pos.hashhi, bestmove, bestscore, depth, bound, ply)
+	end
+
+	return bestscore
+end
+
+local function searchroot(pos, depth, rootcount, excluded, ttmove)
+	pvlen[1] = 0
+	if stopped or checklimits() then
+		return 0, 0
+	end
+
+	nodes += 1
+
+	local moves = movelists[1]
+	local scores = scorelists[1]
+	local n = 0
+	for i = 1, rootcount do
+		local rmv = rootmoves[i]
+		if not excluded[rmv] then
+			n += 1
+			moves[n] = rmv
+		end
+	end
+
+	if n == 0 then
+		return 0, 0
+	end
+
+	local pvhere = followpv
+	followpv = false
+	local pvmove = if pvhere and prevpvlen > 0 then prevpv[1] else 0
+
+	scoremoves(pos, moves, scores, n, pvmove, ttmove, 1)
+
+	local check = incheck(pos)
+	local ext = if useopt and check then 1 else 0
+	local newdepth = depth - 1 + ext
+	local alpha = -infscore
+	local beta = infscore
+	local bestscore = -infscore
+	local bestmove = moves[1]
+
+	for i = 1, n do
+		local mv = pickmove(moves, scores, i, n)
+		if mv == pvmove and pvmove ~= 0 then
+			followpv = true
+		end
+
+		makemove(pos, mv)
+		local sc
+		if i == 1 or not useopt then
+			sc = -negamax(pos, newdepth, -beta, -alpha, 1, true)
+		else
+			sc = -negamax(pos, newdepth, -alpha - 1, -alpha, 1, true)
+			if sc > alpha and not stopped then
+				sc = -negamax(pos, newdepth, -beta, -alpha, 1, true)
+			end
+		end
+		unmakemove(pos, mv)
+
+		if stopped then
+			return 0, 0
+		end
+
+		if sc > bestscore then
+			bestscore = sc
+			bestmove = mv
+		end
+		if sc > alpha then
+			alpha = sc
+			local row = pvtable[1]
+			local childrow = pvtable[2]
+			local clen = pvlen[2]
+			row[1] = mv
+			for k = 1, clen do
+				row[k + 1] = childrow[k]
+			end
+			pvlen[1] = clen + 1
+		end
+	end
+
+	return bestmove, bestscore
+end
+
+local function sortlines(lines)
+	for i = 2, #lines do
+		local cur = lines[i]
+		local j = i - 1
+		while j >= 1 and lines[j].score < cur.score do
+			lines[j + 1] = lines[j]
+			j -= 1
+		end
+		lines[j + 1] = cur
+	end
+end
+
+local function search(pos, opts)
+	local cfg = opts or {}
+	local sk = skill.configure(cfg)
+	local haslimit = cfg.maxdepth ~= nil or cfg.maxtime ~= nil or cfg.maxnodes ~= nil
+	local maxdepth
+	local maxtime = cfg.maxtime
+	if sk.enabled then
+		maxdepth = if cfg.maxdepth ~= nil then math.min(cfg.maxdepth, sk.pickdepth) else sk.pickdepth
+		if maxtime == nil and cfg.maxnodes == nil then
+			maxtime = 5.0
+		end
+	else
+		maxdepth = cfg.maxdepth or (if haslimit then maxply else 6)
+		if not haslimit then
+			maxtime = 5.0
+		end
+	end
+	if maxdepth > maxply then
+		maxdepth = maxply
+	end
+
+	local usett = if cfg.usett == nil then true else cfg.usett
+	useopt = if cfg.useopt == nil then true else cfg.useopt
+	activett = if usett then (cfg.tt or defaulttt) else nil
+	if activett then
+		tt.newage(activett)
+	end
+
+	local t0 = os.clock()
+	nodes = 0
+	stopped = false
+	maxnodes = cfg.maxnodes
+	deadline = if maxtime then t0 + maxtime else nil
+	evalfn = cfg.evalfn or eval.evaluate
+	followpv = false
+	prevpvlen = 0
+
+	buffer.fill(histbuf, 0, 0, 2 * 4096 * 4)
+	for i = 1, maxply + 2 do
+		killer1[i] = 0
+		killer2[i] = 0
+		pvlen[i] = 0
+	end
+
+	local rootcount = genlegal(pos, rootmoves)
+	if rootcount == 0 then
+		local termscore = if incheck(pos) then -matescore else 0
+		return {
+			bestmove = 0,
+			score = termscore,
+			depth = 0,
+			nodes = 0,
+			elapsed = os.clock() - t0,
+			pv = {},
+			lines = {},
+			stopped = false,
+			skilllevel = sk.level,
+		}
+	end
+
+	local reqpv = cfg.multipv or 1
+	if sk.enabled and reqpv < skill.minmultipv then
+		reqpv = skill.minmultipv
+	end
+	if reqpv < 1 then
+		reqpv = 1
+	end
+	local numpv = if reqpv > rootcount then rootcount else reqpv
+
+	local lines = table.create(numpv)
+	local prevlines = table.create(numpv)
+	for i = 1, numpv do
+		local rmv = rootmoves[i]
+		lines[i] = {
+			move = rmv,
+			score = 0,
+			pv = { rmv },
+			depth = 0,
+		}
+		prevlines[i] = {}
+	end
+
+	local completeddepth = 0
+	local excluded = {}
+
+	for depth = 1, maxdepth do
+		table.clear(excluded)
+		local depthlines = table.create(numpv)
+		local aborted = false
+
+		for pvidx = 1, numpv do
+			local pl = prevlines[pvidx]
+			prevpvlen = #pl
+			for k = 1, prevpvlen do
+				prevpv[k] = pl[k]
+			end
+			followpv = prevpvlen > 0
+
+			local rttmove = 0
+			if activett and pvidx == 1 then
+				local hit, hmv = ttprobe(activett, pos.hashlo, pos.hashhi, 0)
+				if hit then
+					rttmove = hmv
+				end
+			end
+
+			local mv, sc = searchroot(pos, depth, rootcount, excluded, rttmove)
+			if stopped or mv == 0 then
+				aborted = true
+				break
+			end
+
+			excluded[mv] = true
+
+			local len = pvlen[1]
+			local pvcopy
+			if len > 0 then
+				pvcopy = table.create(len, 0)
+				for k = 1, len do
+					pvcopy[k] = pvtable[1][k]
+				end
+			else
+				pvcopy = { mv }
+			end
+
+			depthlines[pvidx] = {
+				move = mv,
+				score = sc,
+				pv = pvcopy,
+				depth = depth,
+			}
+
+			if activett and pvidx == 1 then
+				ttstore(activett, pos.hashlo, pos.hashhi, mv, sc, depth, boundexact, 0)
+			end
+		end
+
+		if aborted then
+			break
+		end
+
+		sortlines(depthlines)
+		lines = depthlines
+		completeddepth = depth
+		for i = 1, numpv do
+			prevlines[i] = lines[i].pv
+		end
+
+		local allproven = true
+		for i = 1, numpv do
+			local abssc = math.abs(lines[i].score)
+			if abssc < matethresh or (matescore - abssc) > depth then
+				allproven = false
+				break
+			end
+		end
+		if allproven then
+			break
+		end
+
+		if maxnodes and nodes >= maxnodes then
+			stopped = true
+			break
+		end
+		if deadline and os.clock() >= deadline then
+			stopped = true
+			break
+		end
+	end
+
+	local chosen = if sk.enabled then skill.pickbest(sk, lines) else lines[1]
+	return {
+		bestmove = chosen.move,
+		score = chosen.score,
+		depth = completeddepth,
+		nodes = nodes,
+		elapsed = os.clock() - t0,
+		pv = chosen.pv,
+		lines = lines,
+		stopped = stopped,
+		skilllevel = sk.level,
+	}
+end
+
+return {
+	infscore = infscore,
+	matescore = matescore,
+	matethresh = matethresh,
+	cleartt = cleartt,
+	search = search,
+}

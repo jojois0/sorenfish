@@ -1,0 +1,82 @@
+# sorenfish
+
+A Stockfish 19-inspired chess engine written in pure Luau (`--!native`) with zero external dependencies and no Roblox service/instance requirements. Works out of the box in Lune and Roblox Luau.
+
+## Features
+
+- **0x88 Board & Legal Movegen**: `buffer`-backed 0x88 board, O(1) piece lists, strict 6-field FEN import/export, direct legal move generation (castling, en passant with horizontal-pin checks, promotions, checkmate, stalemate, 50-move rule, threefold repetition), verified against exact perft counts.
+- **Tapered Evaluation**: Modular PeSTO middlegame/endgame material + piece-square tables with custom `evalfn` hook support.
+- **Optimized Search**: Iterative deepening negamax with alpha-beta pruning, quiescence search, 64-bit `bit32` Zobrist hashing, 16-byte packed `buffer` transposition table, MVV-LVA + killers + history move ordering, PVS, Null Move Pruning, LMR, check extensions, and strict time/node/depth budgeting.
+- **MultiPV & Strength Limiting**: Stockfish-style MultiPV ranked lines and strength limiting via `skilllevel` (`0–20`) or `limitstrength` + `elo` (`1320–3190`, clamped below `1320`) using Stockfish's cubic Elo curve and `pickbest` candidate noise.
+
+## Quick Start
+
+Copy `src/` into your project and require it:
+
+```lua
+--!native
+local sorenfish = require("./src")
+
+local pos, err = sorenfish.fen.fromfen(sorenfish.fen.startfen)
+assert(pos, err)
+
+local res = sorenfish.search.search(pos, {
+	limitstrength = true,
+	elo = 1800,
+	maxtime = 0.2,
+})
+
+print("move:", sorenfish.const.movetouci(res.bestmove))
+print("score:", res.score, "depth:", res.depth, "nodes:", res.nodes)
+
+sorenfish.board.makemove(pos, res.bestmove)
+print("fen:", sorenfish.fen.tofen(pos))
+print("state:", sorenfish.movegen.gamestate(pos))
+```
+
+## Search Options
+
+Pass an optional table to `sorenfish.search.search(pos, opts)`:
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `maxdepth` | number | `6` (or `64` if timed) | Maximum search depth |
+| `maxtime` | number | `5.0` (if no limit set) | Time budget in seconds |
+| `maxnodes` | number | `nil` | Node budget |
+| `multipv` | number | `1` (`>= 4` when limited) | Number of ranked candidate lines to return in `res.lines` |
+| `skilllevel` | number | `20` | `20` = unlimited full search; `0–19` pick at `depth = level + 1` |
+| `limitstrength` | boolean | `false` | Enables Elo limiting (takes precedence over `skilllevel`) |
+| `elo` | number | `1320` | Target Elo (`1320–3190`; values below `1320` clamp to `1320`) |
+| `seed` | number | time-seeded | Optional deterministic RNG seed for strength limiting |
+| `tt` | table | built-in 4 MB TT | Custom transposition table from `sorenfish.tt.newtt(mb)` |
+| `usett` | boolean | `true` | Enable/disable transposition table |
+| `evalfn` | function | `sorenfish.eval.evaluate` | Custom evaluation function `(pos) -> number` |
+
+## Project Structure
+
+- `src/const.luau` — piece/color masks, packed 18-bit moves, UCI helpers
+- `src/zobrist.luau` — deterministic `bit32` 64-bit Zobrist keys
+- `src/board.luau` — 0x88 board, piece lists, make/unmake, attack & draw rules
+- `src/fen.luau` — strict FEN parser and exporter
+- `src/movegen.luau` — legal move & capture/promotion generation, game state
+- `src/eval.luau` — tapered PeSTO evaluation
+- `src/tt.luau` — packed `buffer` transposition table
+- `src/skill.luau` — Stockfish cubic Elo curve and MultiPV `pickbest`
+- `src/search.luau` — iterative deepening search, quiescence, MultiPV
+- `src/init.luau` — module entrypoint
+
+## Running Tests & Lint
+
+Requires [Lune](https://lune-org.github.io/docs) (and optionally [Selene](https://kampfkarren.github.io/selene) via `rokit install`):
+
+```sh
+lune run tests/perft.luau
+lune run tests/search.luau
+lune run tests/skill.luau
+selene src
+selene tests
+```
+
+## License
+
+MIT — see [LICENSE](LICENSE).
