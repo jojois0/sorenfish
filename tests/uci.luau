@@ -28,6 +28,16 @@ local function hasprefix(lines, prefix)
 	return nil
 end
 
+local function lastprefix(lines, prefix)
+	local found = nil
+	for i = 1, #lines do
+		if string.sub(lines[i], 1, #prefix) == prefix then
+			found = lines[i]
+		end
+	end
+	return found
+end
+
 local function hasexact(lines, target)
 	for i = 1, #lines do
 		if lines[i] == target then
@@ -69,7 +79,7 @@ local function testucipositionandmates()
 		"go depth 5",
 	})
 	assert(hasexact(out3, "bestmove b3g8"), "uci mate-in-2 failed")
-	local infoline2 = hasprefix(out3, "info ")
+	local infoline2 = lastprefix(out3, "info ")
 	assert(infoline2 ~= nil and string.find(infoline2, "score mate 2", 1, true) ~= nil, "expected score mate 2 in: " .. tostring(infoline2))
 
 	local out4 = runcmds({

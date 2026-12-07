@@ -57,6 +57,9 @@ local function perft(pos, depth)
 end
 
 local function formatscore(sc)
+	if sc == 0 then
+		return "cp 0"
+	end
 	local abssc = math.abs(sc)
 	if abssc >= matethresh then
 		local plies = matescore - abssc
@@ -90,7 +93,7 @@ local function newuci(outfn)
 		skilllevel = 20,
 		limitstrength = false,
 		elo = 1320,
-		usebook = false,
+		usebook = true,
 		emit = outfn or print,
 	}
 end
@@ -229,6 +232,7 @@ local function handlego(state, words)
 	}
 
 	local perftdepth = nil
+	local isinfinite = false
 	local i = 2
 	while i <= #words do
 		local w = words[i]
@@ -271,12 +275,23 @@ local function handlego(state, words)
 		elseif w == "movestogo" and words[i + 1] then
 			opts.movestogo = tonumber(words[i + 1])
 			i += 2
+		elseif w == "infinite" then
+			isinfinite = true
+			i += 1
 		elseif w == "perft" and words[i + 1] then
 			perftdepth = tonumber(words[i + 1])
 			i += 2
 		else
 			i += 1
 		end
+	end
+
+	local hasbudget = opts.maxtime ~= nil or opts.maxnodes ~= nil or opts.wtime ~= nil or opts.btime ~= nil
+	if isinfinite and not hasbudget then
+		opts.maxdepth = opts.maxdepth or 8
+		opts.maxtime = 3.0
+	elseif opts.maxdepth and opts.maxdepth > 8 and not hasbudget then
+		opts.maxtime = 5.0
 	end
 
 	local emit = state.emit
@@ -301,16 +316,31 @@ local function handlego(state, words)
 		return
 	end
 
-	local res = search.search(state.pos, opts)
-	local ms = math.floor(res.elapsed * 1000)
-	local nps = if res.elapsed > 0 then math.floor(res.nodes / res.elapsed) else 0
+	local emitted = false
+	opts.oninfo = function(depth, lines, scnodes, elapsed)
+		emitted = true
+		local ms = math.floor(elapsed * 1000)
+		local nps = if elapsed > 0 then math.floor(scnodes / elapsed) else 0
+		for idx = 1, #lines do
+			local ln = lines[idx]
+			emit(string.format(
+				"info depth %d multipv %d score %s nodes %d nps %d time %d pv %s",
+				depth, idx, formatscore(ln.score), scnodes, nps, ms, formatpv(ln.pv)
+			))
+		end
+	end
 
-	for idx = 1, #res.lines do
-		local ln = res.lines[idx]
-		emit(string.format(
-			"info depth %d multipv %d score %s nodes %d nps %d time %d pv %s",
-			ln.depth, idx, formatscore(ln.score), res.nodes, nps, ms, formatpv(ln.pv)
-		))
+	local res = search.search(state.pos, opts)
+	if not emitted then
+		local ms = math.floor(res.elapsed * 1000)
+		local nps = if res.elapsed > 0 then math.floor(res.nodes / res.elapsed) else 0
+		for idx = 1, #res.lines do
+			local ln = res.lines[idx]
+			emit(string.format(
+				"info depth %d multipv %d score %s nodes %d nps %d time %d pv %s",
+				ln.depth, idx, formatscore(ln.score), res.nodes, nps, ms, formatpv(ln.pv)
+			))
+		end
 	end
 
 	if res.bestmove == 0 then
@@ -341,7 +371,7 @@ local function handleline(state, line)
 		emit("option name Skill Level type spin default 20 min 0 max 20")
 		emit("option name UCI_LimitStrength type check default false")
 		emit("option name UCI_Elo type spin default 1320 min 1320 max 3190")
-		emit("option name OwnBook type check default false")
+		emit("option name OwnBook type check default true")
 		emit("uciok")
 	elseif cmd == "isready" then
 		emit("readyok")

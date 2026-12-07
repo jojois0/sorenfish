@@ -289,10 +289,11 @@ local function allocatetime(pos, cfg)
 	local reserve = math.min(0.02, mytime * 0.1)
 	local maxsafe = math.max(0.005, mytime - reserve)
 	local soft = mytime / mtg + myinc * 0.75
-	if soft > maxsafe * 0.6 then
-		soft = maxsafe * 0.6
+	local maxsoft = math.min(maxsafe * 0.6, 3.0)
+	if soft > maxsoft then
+		soft = maxsoft
 	end
-	local hard = math.min(maxsafe, soft * 2.5)
+	local hard = math.min(maxsafe, soft * 1.8)
 	if hard < soft then
 		hard = soft
 	end
@@ -805,7 +806,7 @@ local function search(pos, opts)
 	stopped = false
 	maxnodes = cfg.maxnodes
 	deadline = if maxtime then t0 + maxtime else nil
-	local softdeadline = if softalloc then t0 + softalloc else nil
+	local softdeadline = if softalloc then t0 + softalloc * 0.55 else nil
 	evalfn = cfg.evalfn or eval.evaluate
 	followpv = false
 	prevpvlen = 0
@@ -875,6 +876,7 @@ local function search(pos, opts)
 		prevlines[i] = {}
 	end
 
+	local oninfo = cfg.oninfo
 	local completeddepth = 0
 	local prevscore = 0
 	local excluded = {}
@@ -966,6 +968,9 @@ local function search(pos, opts)
 		prevscore = lines[1].score
 		for i = 1, numpv do
 			prevlines[i] = lines[i].pv
+		end
+		if oninfo then
+			oninfo(depth, lines, nodes, os.clock() - t0)
 		end
 
 		local allproven = true
