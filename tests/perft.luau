@@ -76,6 +76,11 @@ local function perftcheck(pos, depth)
 	local beforefen = tofen(pos)
 	local beforelo = pos.hashlo
 	local beforehi = pos.hashhi
+	local beforemg = pos.mg
+	local beforeeg = pos.eg
+	local beforephase = pos.phase
+	local beforeplo = pos.pawnhashlo
+	local beforephi = pos.pawnhashhi
 	local moves = movebufs[depth]
 	local n = genlegal(pos, moves)
 	local nodes = 0
@@ -84,9 +89,14 @@ local function perftcheck(pos, depth)
 		makemove(pos, mv)
 		local elo, ehi = computehash(pos)
 		assert(pos.hashlo == elo and pos.hashhi == ehi, "zobrist mismatch after " .. movetouci(mv))
+		local ref = mustfen(tofen(pos))
+		assert(pos.mg == ref.mg and pos.eg == ref.eg and pos.phase == ref.phase, "incremental eval mismatch after " .. movetouci(mv))
+		assert(pos.pawnhashlo == ref.pawnhashlo and pos.pawnhashhi == ref.pawnhashhi, "pawn hash mismatch after " .. movetouci(mv))
 		nodes += perftcheck(pos, depth - 1)
 		unmakemove(pos, mv)
 		assert(pos.hashlo == beforelo and pos.hashhi == beforehi, "hash restore mismatch after " .. movetouci(mv))
+		assert(pos.mg == beforemg and pos.eg == beforeeg and pos.phase == beforephase, "eval restore mismatch after " .. movetouci(mv))
+		assert(pos.pawnhashlo == beforeplo and pos.pawnhashhi == beforephi, "pawn hash restore mismatch after " .. movetouci(mv))
 		assert(tofen(pos) == beforefen, "fen restore mismatch after " .. movetouci(mv))
 	end
 	return nodes
@@ -238,6 +248,7 @@ testrules()
 
 assert(perftcheck(mustfen(fen.startfen), 3) == 8902, "startpos integrity d3 failed")
 assert(perftcheck(mustfen("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1"), 2) == 2039, "kiwipete integrity d2 failed")
+assert(perftcheck(mustfen("r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1"), 2) == 264, "promo integrity d2 failed")
 
 runsuite("startpos", fen.startfen, 1, 20)
 runsuite("startpos", fen.startfen, 2, 400)

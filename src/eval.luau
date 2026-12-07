@@ -3,20 +3,30 @@
 local const = require("./const")
 
 local band = bit32.band
+local bor = bit32.bor
 local bxor = bit32.bxor
 local lshift = bit32.lshift
 local rshift = bit32.rshift
 local readu8 = buffer.readu8
 local writeu8 = buffer.writeu8
+local readi16 = buffer.readi16
+local writei16 = buffer.writei16
+local readu32 = buffer.readu32
+local writeu32 = buffer.writeu32
 
 local pawn = const.pawn
+local knight = const.knight
 local bishop = const.bishop
 local rook = const.rook
+local queen = const.queen
 local king = const.king
+local white = const.white
 local black = const.black
 local wpawn = const.wpawn
 local bpawn = const.bpawn
-local zpieceidx = const.zpieceidx
+local knightdirs = const.knightdirs
+local bishopdirs = const.bishopdirs
+local rookdirs = const.rookdirs
 local sqto64 = const.sqto64
 
 local pieceval = { 100, 320, 330, 500, 900, 0 }
@@ -160,10 +170,24 @@ local wpfile = buffer.create(8)
 local bpfile = buffer.create(8)
 local wminrank = buffer.create(8)
 local bmaxrank = buffer.create(8)
+local wpawnatk = buffer.create(128)
+local bpawnatk = buffer.create(128)
+local kingzone = buffer.create(256)
+local evalgen = 0
 local wpawnsq = table.create(16, 0)
 local bpawnsq = table.create(16, 0)
-local wrooksq = table.create(10, 0)
-local brooksq = table.create(10, 0)
+
+local kzdeltas = { -17, -16, -15, -1, 0, 1, 15, 16, 17 }
+for i = 1, 9 do
+	writeu8(kingzone, kzdeltas[i] + 128, 1)
+end
+
+local pawnttslots = 16384
+local pawnttmask = pawnttslots - 1
+local pawnttbytes = pawnttslots * 16
+local pawntt = buffer.create(pawnttbytes)
+local pawnhits = 0
+local pawnprobes = 0
 
 for sq64 = 0, 63 do
 	local f = band(sq64, 7)
@@ -190,110 +214,40 @@ for pt = 1, 6 do
 	end
 end
 
-local function evaluate(pos)
-	local brd = pos.board
-	local wmg = 0
-	local weg = 0
-	local bmg = 0
-	local beg = 0
-	local phase = 0
-	local wbishops = 0
-	local bbishops = 0
-	local wnonpawn = 0
-	local bnonpawn = 0
-	local wpcnt = 0
-	local bpcnt = 0
-	local wrcnt = 0
-	local brcnt = 0
+local function clearpawntt()
+	buffer.fill(pawntt, 0, 0, pawnttbytes)
+	pawnhits = 0
+	pawnprobes = 0
+end
 
-	buffer.fill(wpfile, 0, 0, 8)
-	buffer.fill(bpfile, 0, 0, 8)
-	buffer.fill(wminrank, 0, 8, 8)
-	buffer.fill(bmaxrank, 0, 0, 8)
+local function pawnhashstats()
+	return pawnhits, pawnprobes
+end
 
-	local wlist = pos.plist[1]
-	local wcnt = pos.pcount[1]
-	for i = 1, wcnt do
-		local sq = wlist[i]
-		local pc = readu8(brd, sq)
-		local pt = band(pc, 7)
-		local tidx = readu8(zpieceidx, pc) * 64 + sqto64(sq) + 1
-		wmg += mgtable[tidx]
-		weg += egtable[tidx]
-		phase += phaseinc[pt]
-
-		if pt == pawn then
-			local f = band(sq, 7)
-			local r = rshift(sq, 4)
-			writeu8(wpfile, f, readu8(wpfile, f) + 1)
-			if r < readu8(wminrank, f) then
-				writeu8(wminrank, f, r)
-			end
-			wpcnt += 1
-			wpawnsq[wpcnt] = sq
-		elseif pt ~= king then
-			wnonpawn += 1
-			if pt == bishop then
-				wbishops += 1
-			elseif pt == rook then
-				wrcnt += 1
-				wrooksq[wrcnt] = sq
-			end
-		end
-	end
-
-	local blist = pos.plist[2]
-	local bcnt = pos.pcount[2]
-	for i = 1, bcnt do
-		local sq = blist[i]
-		local pc = readu8(brd, sq)
-		local pt = band(pc, 7)
-		local tidx = readu8(zpieceidx, pc) * 64 + sqto64(sq) + 1
-		bmg += mgtable[tidx]
-		beg += egtable[tidx]
-		phase += phaseinc[pt]
-
-		if pt == pawn then
-			local f = band(sq, 7)
-			local r = rshift(sq, 4)
-			writeu8(bpfile, f, readu8(bpfile, f) + 1)
-			if r > readu8(bmaxrank, f) then
-				writeu8(bmaxrank, f, r)
-			end
-			bpcnt += 1
-			bpawnsq[bpcnt] = sq
-		elseif pt ~= king then
-			bnonpawn += 1
-			if pt == bishop then
-				bbishops += 1
-			elseif pt == rook then
-				brcnt += 1
-				brooksq[brcnt] = sq
-			end
-		end
-	end
-
-	if wbishops >= 2 then
-		wmg += 30
-		weg += 50
-	end
-	if bbishops >= 2 then
-		bmg += 30
-		beg += 50
-	end
+local function evalpawns(brd, wpcnt, bpcnt)
+	local pmg = 0
+	local peg = 0
+	local wmask = 0
+	local bmask = 0
 
 	for f = 0, 7 do
 		local wc = readu8(wpfile, f)
-		if wc > 1 then
-			local extra = wc - 1
-			wmg -= extra * 10
-			weg -= extra * 20
+		if wc > 0 then
+			wmask = bor(wmask, lshift(1, f))
+			if wc > 1 then
+				local extra = wc - 1
+				pmg -= extra * 10
+				peg -= extra * 20
+			end
 		end
 		local bc = readu8(bpfile, f)
-		if bc > 1 then
-			local extra = bc - 1
-			bmg -= extra * 10
-			beg -= extra * 20
+		if bc > 0 then
+			bmask = bor(bmask, lshift(1, f))
+			if bc > 1 then
+				local extra = bc - 1
+				pmg += extra * 10
+				peg += extra * 20
+			end
 		end
 	end
 
@@ -305,8 +259,17 @@ local function evaluate(pos)
 		local right = if f < 7 then f + 1 else 7
 
 		if (f == 0 or readu8(wpfile, f - 1) == 0) and (f == 7 or readu8(wpfile, f + 1) == 0) then
-			wmg -= 12
-			weg -= 16
+			pmg -= 12
+			peg -= 16
+		end
+
+		local connected = (band(sq - 17, 0x88) == 0 and readu8(brd, sq - 17) == wpawn)
+			or (band(sq - 15, 0x88) == 0 and readu8(brd, sq - 15) == wpawn)
+			or (band(sq - 1, 0x88) == 0 and readu8(brd, sq - 1) == wpawn)
+			or (band(sq + 1, 0x88) == 0 and readu8(brd, sq + 1) == wpawn)
+		if connected then
+			pmg += 6
+			peg += 8
 		end
 
 		local passed = true
@@ -317,10 +280,11 @@ local function evaluate(pos)
 			end
 		end
 		if passed then
-			wmg += passedmg[r]
-			weg += passedeg[r]
-			if readu8(brd, sq + 16) == 0 then
-				weg += r * 3
+			pmg += passedmg[r]
+			peg += passedeg[r]
+			if connected then
+				pmg += r * 4
+				peg += r * 6
 			end
 		end
 	end
@@ -334,8 +298,17 @@ local function evaluate(pos)
 		local right = if f < 7 then f + 1 else 7
 
 		if (f == 0 or readu8(bpfile, f - 1) == 0) and (f == 7 or readu8(bpfile, f + 1) == 0) then
-			bmg -= 12
-			beg -= 16
+			pmg += 12
+			peg += 16
+		end
+
+		local connected = (band(sq + 17, 0x88) == 0 and readu8(brd, sq + 17) == bpawn)
+			or (band(sq + 15, 0x88) == 0 and readu8(brd, sq + 15) == bpawn)
+			or (band(sq - 1, 0x88) == 0 and readu8(brd, sq - 1) == bpawn)
+			or (band(sq + 1, 0x88) == 0 and readu8(brd, sq + 1) == bpawn)
+		if connected then
+			pmg -= 6
+			peg -= 8
 		end
 
 		local passed = true
@@ -346,105 +319,464 @@ local function evaluate(pos)
 			end
 		end
 		if passed then
-			bmg += passedmg[rel]
-			beg += passedeg[rel]
-			if readu8(brd, sq - 16) == 0 then
-				beg += rel * 3
+			pmg -= passedmg[rel]
+			peg -= passedeg[rel]
+			if connected then
+				pmg -= rel * 4
+				peg -= rel * 6
 			end
 		end
 	end
 
-	for i = 1, wrcnt do
-		local sq = wrooksq[i]
-		local f = band(sq, 7)
-		local r = rshift(sq, 4)
-		if readu8(wpfile, f) == 0 then
-			if readu8(bpfile, f) == 0 then
-				wmg += 22
-				weg += 12
-			else
-				wmg += 12
-				weg += 6
+	return pmg, peg, wmask, bmask
+end
+
+local function evaluate(pos, alpha, beta)
+	local brd = pos.board
+	local mg = pos.mg
+	local eg = pos.eg
+	local phase = pos.phase
+
+	local phlo = pos.pawnhashlo
+	local phhi = pos.pawnhashhi
+	local poff = lshift(band(phlo, pawnttmask), 4)
+	pawnprobes += 1
+	local phit = readu8(pawntt, poff + 14) == 1
+		and readu32(pawntt, poff) == phhi
+		and readu32(pawntt, poff + 4) == phlo
+
+	local mgphase = if phase > 24 then 24 else phase
+	local egphase = 24 - mgphase
+
+	local wmask
+	local bmask
+	if phit then
+		pawnhits += 1
+		mg += readi16(pawntt, poff + 8)
+		eg += readi16(pawntt, poff + 10)
+		wmask = readu8(pawntt, poff + 12)
+		bmask = readu8(pawntt, poff + 13)
+
+		if egphase < 14 and alpha ~= nil and beta ~= nil then
+			local lnum = mg * mgphase + eg * egphase
+			local lsc = if lnum >= 0 then math.floor(lnum / 24) else -math.floor(-lnum / 24)
+			if pos.side == black then
+				lsc = -lsc
 			end
-		end
-		if r == 6 then
-			wmg += 18
-			weg += 28
+			if lsc >= beta + 250 or lsc <= alpha - 250 then
+				return if lsc == 0 then 0 else lsc
+			end
 		end
 	end
 
-	for i = 1, brcnt do
-		local sq = brooksq[i]
-		local f = band(sq, 7)
-		local r = rshift(sq, 4)
-		if readu8(bpfile, f) == 0 then
-			if readu8(wpfile, f) == 0 then
-				bmg += 22
-				beg += 12
-			else
-				bmg += 12
-				beg += 6
+	evalgen += 1
+	if evalgen > 255 then
+		buffer.fill(wpawnatk, 0, 0, 128)
+		buffer.fill(bpawnatk, 0, 0, 128)
+		evalgen = 1
+	end
+	local gen = evalgen
+	buffer.fill(wminrank, 0, 8, 8)
+	buffer.fill(bmaxrank, 0, 0, 8)
+
+	local wlist = pos.plist[1]
+	local wcnt = pos.pcount[1]
+	local blist = pos.plist[2]
+	local bcnt = pos.pcount[2]
+
+	local wpcnt = 0
+	local bpcnt = 0
+	local wbishops = 0
+	local bbishops = 0
+	local wnonpawn = 0
+	local bnonpawn = 0
+
+	if not phit then
+		buffer.fill(wpfile, 0, 0, 8)
+		buffer.fill(bpfile, 0, 0, 8)
+	end
+
+	for i = 1, wcnt do
+		local sq = wlist[i]
+		local pt = band(readu8(brd, sq), 7)
+		if pt == pawn then
+			local f = band(sq, 7)
+			local r = rshift(sq, 4)
+			local a1 = sq + 15
+			if band(a1, 0x88) == 0 then
+				writeu8(wpawnatk, a1, gen)
+			end
+			local a2 = sq + 17
+			if band(a2, 0x88) == 0 then
+				writeu8(wpawnatk, a2, gen)
+			end
+			if r < readu8(wminrank, f) then
+				writeu8(wminrank, f, r)
+			end
+			if not phit then
+				writeu8(wpfile, f, readu8(wpfile, f) + 1)
+				wpcnt += 1
+				wpawnsq[wpcnt] = sq
+			end
+		elseif pt ~= king then
+			wnonpawn += 1
+			if pt == bishop then
+				wbishops += 1
 			end
 		end
-		if r == 1 then
-			bmg += 18
-			beg += 28
+	end
+
+	for i = 1, bcnt do
+		local sq = blist[i]
+		local pt = band(readu8(brd, sq), 7)
+		if pt == pawn then
+			local f = band(sq, 7)
+			local r = rshift(sq, 4)
+			local a1 = sq - 15
+			if band(a1, 0x88) == 0 then
+				writeu8(bpawnatk, a1, gen)
+			end
+			local a2 = sq - 17
+			if band(a2, 0x88) == 0 then
+				writeu8(bpawnatk, a2, gen)
+			end
+			if r > readu8(bmaxrank, f) then
+				writeu8(bmaxrank, f, r)
+			end
+			if not phit then
+				writeu8(bpfile, f, readu8(bpfile, f) + 1)
+				bpcnt += 1
+				bpawnsq[bpcnt] = sq
+			end
+		elseif pt ~= king then
+			bnonpawn += 1
+			if pt == bishop then
+				bbishops += 1
+			end
 		end
+	end
+
+	if not phit then
+		local pmg, peg, wm, bm = evalpawns(brd, wpcnt, bpcnt)
+		mg += pmg
+		eg += peg
+		wmask = wm
+		bmask = bm
+		writeu32(pawntt, poff, phhi)
+		writeu32(pawntt, poff + 4, phlo)
+		writei16(pawntt, poff + 8, pmg)
+		writei16(pawntt, poff + 10, peg)
+		writeu8(pawntt, poff + 12, wm)
+		writeu8(pawntt, poff + 13, bm)
+		writeu8(pawntt, poff + 14, 1)
+	end
+
+	if wbishops >= 2 then
+		mg += 30
+		eg += 50
+	end
+	if bbishops >= 2 then
+		mg -= 30
+		eg -= 50
 	end
 
 	local wk = pos.kingsq[1]
 	local wkf = band(wk, 7)
 	local wkr = rshift(wk, 4)
+	local bk = pos.kingsq[2]
+	local bkf = band(bk, 7)
+	local bkr = rshift(bk, 4)
+
+	local watkcnt = 0
+	local watkweight = 0
+	local batkcnt = 0
+	local batkweight = 0
+
+	local bkoff = 128 - bk
+	local wkoff = 128 - wk
+
+	for i = 1, wcnt do
+		local sq = wlist[i]
+		local pt = band(readu8(brd, sq), 7)
+		if pt == knight then
+			local f = band(sq, 7)
+			local r = rshift(sq, 4)
+			if r >= 3 and r <= 5 then
+				local sup = (band(sq - 17, 0x88) == 0 and readu8(brd, sq - 17) == wpawn)
+					or (band(sq - 15, 0x88) == 0 and readu8(brd, sq - 15) == wpawn)
+				if sup and (f == 0 or readu8(bmaxrank, f - 1) <= r) and (f == 7 or readu8(bmaxrank, f + 1) <= r) then
+					mg += 18
+					eg += 10
+				end
+			end
+			local mob = 0
+			local kz = 0
+			for j = 1, 8 do
+				local to = sq + knightdirs[j]
+				if band(to, 0x88) == 0 then
+					if band(readu8(brd, to), white) == 0 and readu8(bpawnatk, to) ~= gen then
+						mob += 1
+					end
+					if readu8(kingzone, to + bkoff) == 1 then
+						kz += 1
+					end
+				end
+			end
+			local dm = mob - 4
+			mg += dm * 2
+			eg += dm * 2
+			if kz > 0 then
+				watkcnt += 1
+				watkweight += kz * 2
+			end
+		elseif pt == bishop then
+			local mob = 0
+			local kz = 0
+			for j = 1, 4 do
+				local dir = bishopdirs[j]
+				local to = sq + dir
+				while band(to, 0x88) == 0 do
+					local tpc = readu8(brd, to)
+					if band(tpc, white) == 0 and readu8(bpawnatk, to) ~= gen then
+						mob += 1
+					end
+					if readu8(kingzone, to + bkoff) == 1 then
+						kz += 1
+					end
+					if tpc ~= 0 then
+						break
+					end
+					to += dir
+				end
+			end
+			local dm = mob - 6
+			mg += dm * 3
+			eg += dm * 3
+			if kz > 0 then
+				watkcnt += 1
+				watkweight += kz * 2
+			end
+		elseif pt == rook then
+			local f = band(sq, 7)
+			local r = rshift(sq, 4)
+			local fbit = lshift(1, f)
+			if band(wmask, fbit) == 0 then
+				if band(bmask, fbit) == 0 then
+					mg += 22
+					eg += 12
+				else
+					mg += 12
+					eg += 6
+				end
+			end
+			if r == 6 then
+				mg += 18
+				eg += 28
+			end
+			local mob = 0
+			local kz = 0
+			for j = 1, 4 do
+				local dir = rookdirs[j]
+				local to = sq + dir
+				while band(to, 0x88) == 0 do
+					local tpc = readu8(brd, to)
+					if band(tpc, white) == 0 and readu8(bpawnatk, to) ~= gen then
+						mob += 1
+					end
+					if readu8(kingzone, to + bkoff) == 1 then
+						kz += 1
+					end
+					if tpc ~= 0 then
+						break
+					end
+					to += dir
+				end
+			end
+			local dm = mob - 7
+			mg += dm
+			eg += dm * 2
+			if kz > 0 then
+				watkcnt += 1
+				watkweight += kz * 3
+			end
+		elseif pt == queen then
+			local qf = band(sq, 7)
+			local qr = rshift(sq, 4)
+			if math.abs(qf - bkf) <= 3 and math.abs(qr - bkr) <= 3 then
+				watkcnt += 1
+				watkweight += 4
+			end
+		end
+	end
+
+	for i = 1, bcnt do
+		local sq = blist[i]
+		local pt = band(readu8(brd, sq), 7)
+		if pt == knight then
+			local f = band(sq, 7)
+			local r = rshift(sq, 4)
+			if r >= 2 and r <= 4 then
+				local sup = (band(sq + 17, 0x88) == 0 and readu8(brd, sq + 17) == bpawn)
+					or (band(sq + 15, 0x88) == 0 and readu8(brd, sq + 15) == bpawn)
+				if sup and (f == 0 or readu8(wminrank, f - 1) >= r) and (f == 7 or readu8(wminrank, f + 1) >= r) then
+					mg -= 18
+					eg -= 10
+				end
+			end
+			local mob = 0
+			local kz = 0
+			for j = 1, 8 do
+				local to = sq + knightdirs[j]
+				if band(to, 0x88) == 0 then
+					if band(readu8(brd, to), black) == 0 and readu8(wpawnatk, to) ~= gen then
+						mob += 1
+					end
+					if readu8(kingzone, to + wkoff) == 1 then
+						kz += 1
+					end
+				end
+			end
+			local dm = mob - 4
+			mg -= dm * 2
+			eg -= dm * 2
+			if kz > 0 then
+				batkcnt += 1
+				batkweight += kz * 2
+			end
+		elseif pt == bishop then
+			local mob = 0
+			local kz = 0
+			for j = 1, 4 do
+				local dir = bishopdirs[j]
+				local to = sq + dir
+				while band(to, 0x88) == 0 do
+					local tpc = readu8(brd, to)
+					if band(tpc, black) == 0 and readu8(wpawnatk, to) ~= gen then
+						mob += 1
+					end
+					if readu8(kingzone, to + wkoff) == 1 then
+						kz += 1
+					end
+					if tpc ~= 0 then
+						break
+					end
+					to += dir
+				end
+			end
+			local dm = mob - 6
+			mg -= dm * 3
+			eg -= dm * 3
+			if kz > 0 then
+				batkcnt += 1
+				batkweight += kz * 2
+			end
+		elseif pt == rook then
+			local f = band(sq, 7)
+			local r = rshift(sq, 4)
+			local fbit = lshift(1, f)
+			if band(bmask, fbit) == 0 then
+				if band(wmask, fbit) == 0 then
+					mg -= 22
+					eg -= 12
+				else
+					mg -= 12
+					eg -= 6
+				end
+			end
+			if r == 1 then
+				mg -= 18
+				eg -= 28
+			end
+			local mob = 0
+			local kz = 0
+			for j = 1, 4 do
+				local dir = rookdirs[j]
+				local to = sq + dir
+				while band(to, 0x88) == 0 do
+					local tpc = readu8(brd, to)
+					if band(tpc, black) == 0 and readu8(wpawnatk, to) ~= gen then
+						mob += 1
+					end
+					if readu8(kingzone, to + wkoff) == 1 then
+						kz += 1
+					end
+					if tpc ~= 0 then
+						break
+					end
+					to += dir
+				end
+			end
+			local dm = mob - 7
+			mg -= dm
+			eg -= dm * 2
+			if kz > 0 then
+				batkcnt += 1
+				batkweight += kz * 3
+			end
+		elseif pt == queen then
+			local qf = band(sq, 7)
+			local qr = rshift(sq, 4)
+			if math.abs(qf - wkf) <= 3 and math.abs(qr - wkr) <= 3 then
+				batkcnt += 1
+				batkweight += 4
+			end
+		end
+	end
+
+	if watkcnt >= 2 then
+		local danger = watkweight * watkcnt * 2
+		mg += if danger > 120 then 120 else danger
+	end
+	if batkcnt >= 2 then
+		local danger = batkweight * batkcnt * 2
+		mg -= if danger > 120 then 120 else danger
+	end
+
 	if wkr <= 1 and (wkf <= 2 or wkf >= 5) then
 		local sleft = if wkf > 0 then wkf - 1 else 0
 		local sright = if wkf < 7 then wkf + 1 else 7
 		for sf = sleft, sright do
 			if readu8(brd, lshift(wkr + 1, 4) + sf) == wpawn then
-				wmg += 14
+				mg += 14
 			elseif readu8(brd, lshift(wkr + 2, 4) + sf) == wpawn then
-				wmg += 7
+				mg += 7
 			end
-			if readu8(wpfile, sf) == 0 then
-				wmg -= 12
+			if band(wmask, lshift(1, sf)) == 0 then
+				mg -= 12
 			end
 		end
 	end
 
-	local bk = pos.kingsq[2]
-	local bkf = band(bk, 7)
-	local bkr = rshift(bk, 4)
 	if bkr >= 6 and (bkf <= 2 or bkf >= 5) then
 		local sleft = if bkf > 0 then bkf - 1 else 0
 		local sright = if bkf < 7 then bkf + 1 else 7
 		for sf = sleft, sright do
 			if readu8(brd, lshift(bkr - 1, 4) + sf) == bpawn then
-				bmg += 14
+				mg -= 14
 			elseif readu8(brd, lshift(bkr - 2, 4) + sf) == bpawn then
-				bmg += 7
+				mg -= 7
 			end
-			if readu8(bpfile, sf) == 0 then
-				bmg -= 12
+			if band(bmask, lshift(1, sf)) == 0 then
+				mg += 12
 			end
 		end
 	end
-
-	local mgphase = if phase > 24 then 24 else phase
-	local egphase = 24 - mgphase
 
 	if egphase >= 14 then
-		local egdiff = weg - beg
-		if egdiff >= 200 and wnonpawn > 0 then
+		if eg >= 200 and wnonpawn > 0 then
 			local kdist = math.abs(wkf - bkf) + math.abs(wkr - bkr)
-			weg += centerdist[sqto64(bk) + 1] * 10 + (14 - kdist) * 4
-		elseif egdiff <= -200 and bnonpawn > 0 then
+			eg += centerdist[sqto64(bk) + 1] * 10 + (14 - kdist) * 4
+		elseif eg <= -200 and bnonpawn > 0 then
 			local kdist = math.abs(wkf - bkf) + math.abs(wkr - bkr)
-			beg += centerdist[sqto64(wk) + 1] * 10 + (14 - kdist) * 4
+			eg -= centerdist[sqto64(wk) + 1] * 10 + (14 - kdist) * 4
 		end
 	end
 
-	local num = (wmg - bmg) * mgphase + (weg - beg) * egphase
+	local num = mg * mgphase + eg * egphase
 	local score = if num >= 0 then math.floor(num / 24) else -math.floor(-num / 24)
-
+	if score == 0 then
+		return 0
+	end
 	if pos.side == black then
 		return -score
 	end
@@ -453,8 +785,12 @@ end
 
 return {
 	evaluate = evaluate,
+	clearpawntt = clearpawntt,
+	pawnhashstats = pawnhashstats,
 	pieceval = pieceval,
 	mgval = mgval,
 	egval = egval,
 	phaseinc = phaseinc,
+	mgtable = mgtable,
+	egtable = egtable,
 }

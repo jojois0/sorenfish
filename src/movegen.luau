@@ -48,6 +48,7 @@ local isattacked = board.isattacked
 local incheck = board.incheck
 local isdraw50 = board.isdraw50
 local isrepetition = board.isrepetition
+local isinsufficient = board.isinsufficient
 
 local pinray = buffer.create(128)
 local blockmask = buffer.create(128)
@@ -651,6 +652,9 @@ local function gamestate(pos)
 	end
 	if isrepetition(pos) then
 		return "repetition"
+	end
+	if isinsufficient(pos) then
+		return "insufficient"
 	end
 	return "ongoing"
 end

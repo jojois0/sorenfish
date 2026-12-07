@@ -223,7 +223,7 @@ end
 local function testtactics()
 	local cases = {
 		{ name = "freequeen", fenstr = "4k3/8/8/3q4/8/8/3R4/4K3 w - - 0 1", move = "d2d5", depth = 4, minscore = 400 },
-		{ name = "knightfork", fenstr = "4k3/1q6/8/8/4N3/8/8/4K3 w - - 0 1", move = "e4d6", depth = 4, minscore = 200 },
+		{ name = "knightfork", fenstr = "4k3/1q6/8/8/4N3/8/P7/4K3 w - - 0 1", move = "e4d6", depth = 4, minscore = 200 },
 		{ name = "rookskewer", fenstr = "3k2q1/8/8/8/8/8/8/R3K3 w - - 0 1", move = "a1a8", depth = 4, minscore = 400 },
 	}
 

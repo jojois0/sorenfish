@@ -44,6 +44,7 @@ local hasnonpawn = board.hasnonpawn
 local incheck = board.incheck
 local repcount = board.repcount
 local isdraw50 = board.isdraw50
+local isinsufficient = board.isinsufficient
 
 local genlegal = movegen.genlegal
 local gencaptures = movegen.gencaptures
@@ -66,6 +67,7 @@ local promobonus = { 200, 300, 500, 900 }
 
 local movelists = table.create(maxply + 2)
 local scorelists = table.create(maxply + 2)
+local quietlists = table.create(maxply + 2)
 local pvtable = table.create(maxply + 2)
 local pvlen = table.create(maxply + 2, 0)
 local killer1 = table.create(maxply + 2, 0)
@@ -73,13 +75,28 @@ local killer2 = table.create(maxply + 2, 0)
 local prevpv = table.create(maxply + 2, 0)
 local rootmoves = table.create(256, 0)
 local histbuf = buffer.create(2 * 4096 * 4)
+local counterbuf = buffer.create(2 * 6 * 64 * 4)
 local seegain = table.create(32, 0)
 local seeremsq = table.create(32, 0)
 local seerempc = table.create(32, 0)
 
+local lmrtable = table.create(64)
+for d = 1, 64 do
+	local row = table.create(64, 0)
+	for m = 1, 64 do
+		local r = math.floor(0.5 + math.log(d) * math.log(m) / 2.75)
+		if r < 1 then
+			r = 1
+		end
+		row[m] = r
+	end
+	lmrtable[d] = row
+end
+
 for i = 1, maxply + 2 do
 	movelists[i] = table.create(256, 0)
 	scorelists[i] = table.create(256, 0)
+	quietlists[i] = table.create(256, 0)
 	pvtable[i] = table.create(maxply + 2, 0)
 end
 
@@ -109,6 +126,33 @@ local function checklimits()
 		return true
 	end
 	return false
+end
+
+local function updatehist(sidebase, mv, bonus)
+	local hoff = lshift(sidebase + sqto64(movefrom(mv)) * 64 + sqto64(moveto(mv)), 2)
+	local cur = readi32(histbuf, hoff)
+	local absb = if bonus >= 0 then bonus else -bonus
+	local damp = cur * absb
+	local term = if damp >= 0 then math.floor(damp / 16384) else -math.floor(-damp / 16384)
+	writei32(histbuf, hoff, cur + bonus - term)
+end
+
+local function counteroffset(pos)
+	local p = pos.ply
+	if p <= 1 then
+		return -1
+	end
+	local prevmv = pos.histmove[p - 1]
+	if prevmv == 0 then
+		return -1
+	end
+	local prevto = moveto(prevmv)
+	local prevpt = band(readu8(pos.board, prevto), 7)
+	if prevpt < 1 or prevpt > 6 then
+		return -1
+	end
+	local sidx = rshift(pos.side, 3) - 1
+	return lshift(sidx * 384 + (prevpt - 1) * 64 + sqto64(prevto), 2)
 end
 
 local function smallestattacker(brd, sq, side)
@@ -300,7 +344,7 @@ local function allocatetime(pos, cfg)
 	return soft, hard
 end
 
-local function scoremoves(pos, moves, scores, n, pvmove, ttmove, idx)
+local function scoremoves(pos, moves, scores, n, pvmove, ttmove, idx, cmove)
 	local brd = pos.board
 	local k1 = killer1[idx]
 	local k2 = killer2[idx]
@@ -322,8 +366,13 @@ local function scoremoves(pos, moves, scores, n, pvmove, ttmove, idx)
 					local victim = if flag == flagep then pawn else band(readu8(brd, moveto(mv)), 7)
 					local attacker = band(readu8(brd, movefrom(mv)), 7)
 					local mvv = mvvval[victim] * 16 - attacker
-					if useopt and not ispromo and attacker > victim and see(pos, mv) < 0 then
-						s = -100000 + mvv
+					if useopt and not ispromo and attacker > victim then
+						local seesc = see(pos, mv)
+						if seesc < 0 then
+							s = -100000 + seesc
+						else
+							s = 1000000 + mvv
+						end
 					else
 						s = 1000000 + mvv
 					end
@@ -336,6 +385,8 @@ local function scoremoves(pos, moves, scores, n, pvmove, ttmove, idx)
 				scores[i] = 900000
 			elseif mv == k2 then
 				scores[i] = 890000
+			elseif useopt and mv == cmove and cmove ~= 0 then
+				scores[i] = 880000
 			elseif useopt then
 				local hoff = lshift(sidebase + sqto64(movefrom(mv)) * 64 + sqto64(moveto(mv)), 2)
 				scores[i] = readi32(histbuf, hoff)
@@ -364,7 +415,7 @@ local function pickmove(moves, scores, startidx, n)
 		scores[startidx] = scores[bestidx]
 		scores[bestidx] = tmps
 	end
-	return moves[startidx]
+	return moves[startidx], scores[startidx]
 end
 
 local function qsearch(pos, alpha, beta, ply)
@@ -375,7 +426,7 @@ local function qsearch(pos, alpha, beta, ply)
 	nodes += 1
 
 	if ply > 0 then
-		if repcount(pos) >= 2 then
+		if repcount(pos) >= 2 or isinsufficient(pos) then
 			return 0
 		end
 		if isdraw50(pos) then
@@ -387,7 +438,7 @@ local function qsearch(pos, alpha, beta, ply)
 	end
 
 	if ply >= maxply then
-		return evalfn(pos)
+		return evalfn(pos, alpha, beta)
 	end
 
 	local ispv = (beta - alpha) > 1
@@ -416,6 +467,7 @@ local function qsearch(pos, alpha, beta, ply)
 	local check = incheck(pos)
 	local bestscore = -infscore
 	local bestmove = 0
+	local standpat = 0
 	local n
 
 	if check then
@@ -424,7 +476,7 @@ local function qsearch(pos, alpha, beta, ply)
 			return -matescore + ply
 		end
 	else
-		local standpat = evalfn(pos)
+		standpat = evalfn(pos, alpha, beta)
 		bestscore = standpat
 		if standpat >= beta then
 			if activett and ply > 0 then
@@ -441,14 +493,24 @@ local function qsearch(pos, alpha, beta, ply)
 		end
 	end
 
-	scoremoves(pos, moves, scores, n, 0, ttmove, idx)
+	scoremoves(pos, moves, scores, n, 0, ttmove, idx, 0)
+	local brd = pos.board
+	local candelta = useopt and not check and pos.phase > 4
 
 	for i = 1, n do
-		local mv = pickmove(moves, scores, i, n)
+		local mv, msc = pickmove(moves, scores, i, n)
 		if useopt and not check then
 			local flag = moveflag(mv)
-			if band(flag, 8) == 0 and scores[i] < 0 then
-				break
+			if band(flag, 8) == 0 then
+				if msc < -50000 then
+					break
+				end
+				if candelta then
+					local vpt = if flag == flagep then pawn else band(readu8(brd, moveto(mv)), 7)
+					if standpat + seeval[vpt] + 250 < alpha then
+						continue
+					end
+				end
 			end
 		end
 		makemove(pos, mv)
@@ -492,7 +554,7 @@ local function negamax(pos, depth, alpha, beta, ply, allownull)
 	end
 
 	if ply > 0 then
-		if repcount(pos) >= 2 then
+		if repcount(pos) >= 2 or isinsufficient(pos) then
 			return 0
 		end
 		if isdraw50(pos) then
@@ -530,10 +592,13 @@ local function negamax(pos, depth, alpha, beta, ply, allownull)
 	nodes += 1
 
 	local check = incheck(pos)
+	if useopt and not ispv and not check and depth >= 4 and ttmove == 0 then
+		depth -= 1
+	end
 	local canfut = false
 
 	if useopt and not ispv and not check and math.abs(beta) < matethresh then
-		local staticeval = evalfn(pos)
+		local staticeval = evalfn(pos, alpha - 150 * depth, beta + 120 * depth)
 		if depth <= 3 and staticeval - 120 * depth >= beta then
 			return staticeval
 		end
@@ -568,26 +633,41 @@ local function negamax(pos, depth, alpha, beta, ply, allownull)
 		return 0
 	end
 
+	local cmoff = if useopt then counteroffset(pos) else -1
+	local cmove = if cmoff >= 0 then readi32(counterbuf, cmoff) else 0
 	local pvmove = if pvhere and ply < prevpvlen then prevpv[idx] else 0
-	scoremoves(pos, moves, scores, n, pvmove, ttmove, idx)
+	scoremoves(pos, moves, scores, n, pvmove, ttmove, idx, cmove)
 
 	local ext = if useopt and check and ply < 24 then 1 else 0
 	local newdepth = depth - 1 + ext
 	local k1 = killer1[idx]
 	local k2 = killer2[idx]
+	local lmpcount = if useopt and not ispv and not check and depth <= 3 and math.abs(alpha) < matethresh then (5 + 2 * depth * depth) else 256
+	local seethresh = -100000 - 100 * depth
+	local qlist = quietlists[idx]
+	local quietcnt = 0
 	local bestscore = -infscore
 	local bestmove = 0
+	local lmrrow = lmrtable[if depth > 64 then 64 else depth]
 
 	for i = 1, n do
-		local mv = pickmove(moves, scores, i, n)
-		local isquiet = band(moveflag(mv), 12) == 0
+		local mv, msc = pickmove(moves, scores, i, n)
+		local flag = moveflag(mv)
+		local isquiet = band(flag, 12) == 0
 		if mv == pvmove and pvmove ~= 0 then
 			followpv = true
 		end
 
 		makemove(pos, mv)
 		local givescheck = if useopt then incheck(pos) else false
-		if canfut and i > 1 and isquiet and mv ~= k1 and mv ~= k2 and not givescheck then
+
+		if isquiet then
+			if (canfut or quietcnt >= lmpcount) and i > 1 and mv ~= k1 and mv ~= k2 and mv ~= cmove and not givescheck then
+				unmakemove(pos, mv)
+				followpv = false
+				continue
+			end
+		elseif useopt and not ispv and not check and depth <= 3 and i > 1 and not givescheck and band(flag, 8) == 0 and msc < seethresh then
 			unmakemove(pos, mv)
 			followpv = false
 			continue
@@ -598,14 +678,27 @@ local function negamax(pos, depth, alpha, beta, ply, allownull)
 			sc = -negamax(pos, newdepth, -beta, -alpha, ply + 1, true)
 		else
 			local didlmr = false
-			if depth >= 3 and i >= 4 and not check and isquiet and mv ~= k1 and mv ~= k2 and not givescheck then
-				local lmr = if depth >= 5 and i >= 8 then 2 else 1
-				local rdepth = newdepth - lmr
-				if rdepth < 1 then
-					rdepth = 1
+			if depth >= 3 and i >= 4 and not check and isquiet and not givescheck then
+				local lmr = lmrrow[if i > 64 then 64 else i]
+				if ispv then
+					lmr -= 1
 				end
-				didlmr = true
-				sc = -negamax(pos, rdepth, -alpha - 1, -alpha, ply + 1, true)
+				if mv == k1 or mv == k2 or mv == cmove then
+					lmr -= 1
+				end
+				if msc < -2000 then
+					lmr += 1
+				end
+				if lmr > 0 then
+					local rdepth = newdepth - lmr
+					if rdepth < 1 then
+						rdepth = 1
+					end
+					didlmr = true
+					sc = -negamax(pos, rdepth, -alpha - 1, -alpha, ply + 1, true)
+				else
+					sc = -negamax(pos, newdepth, -alpha - 1, -alpha, ply + 1, true)
+				end
 			else
 				sc = -negamax(pos, newdepth, -alpha - 1, -alpha, ply + 1, true)
 			end
@@ -635,12 +728,17 @@ local function negamax(pos, depth, alpha, beta, ply, allownull)
 						end
 						if useopt then
 							local sidebase = (rshift(pos.side, 3) - 1) * 4096
-							local hoff = lshift(sidebase + sqto64(movefrom(mv)) * 64 + sqto64(moveto(mv)), 2)
-							local hval = readi32(histbuf, hoff) + depth * depth
-							if hval > 400000 then
-								hval = 400000
+							local bonus = depth * depth * 16
+							if bonus > 2000 then
+								bonus = 2000
 							end
-							writei32(histbuf, hoff, hval)
+							updatehist(sidebase, mv, bonus)
+							for q = 1, quietcnt do
+								updatehist(sidebase, qlist[q], -bonus)
+							end
+							if cmoff >= 0 then
+								writei32(counterbuf, cmoff, mv)
+							end
 						end
 					end
 					if activett then
@@ -658,6 +756,11 @@ local function negamax(pos, depth, alpha, beta, ply, allownull)
 				end
 				pvlen[idx] = clen + 1
 			end
+		end
+
+		if isquiet then
+			quietcnt += 1
+			qlist[quietcnt] = mv
 		end
 	end
 
@@ -696,7 +799,7 @@ local function searchroot(pos, depth, rootcount, excluded, ttmove, alpha, beta)
 	end
 
 	local pvmove = if pvhere and prevpvlen > 0 then prevpv[1] else 0
-	scoremoves(pos, moves, scores, n, pvmove, ttmove, 1)
+	scoremoves(pos, moves, scores, n, pvmove, ttmove, 1, 0)
 
 	local check = incheck(pos)
 	local ext = if useopt and check then 1 else 0
@@ -812,6 +915,7 @@ local function search(pos, opts)
 	prevpvlen = 0
 
 	buffer.fill(histbuf, 0, 0, 2 * 4096 * 4)
+	buffer.fill(counterbuf, 0, 0, 2 * 6 * 64 * 4)
 	for i = 1, maxply + 2 do
 		killer1[i] = 0
 		killer2[i] = 0

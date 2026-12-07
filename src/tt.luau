@@ -19,16 +19,17 @@ local matethresh = 29000
 
 local function newtt(mb)
 	local bytes = math.max(16384, math.floor((mb or 4) * 1024 * 1024))
-	local slots = 1024
-	while slots * 32 <= bytes do
-		slots *= 2
+	local clusters = 256
+	while clusters * 128 <= bytes do
+		clusters *= 2
 	end
-	local totalbytes = slots * 16
+	local totalbytes = clusters * 64
 	return {
 		data = buffer.create(totalbytes),
-		slots = slots,
+		slots = clusters * 4,
+		clusters = clusters,
 		bytes = totalbytes,
-		mask = slots - 1,
+		mask = clusters - 1,
 		gen = 1,
 	}
 end
@@ -47,36 +48,32 @@ local function newage(tbl)
 end
 
 local function probe(tbl, hlo, hhi, ply)
-	local off = lshift(band(hlo, tbl.mask), 4)
+	local base = lshift(band(hlo, tbl.mask), 6)
 	local data = tbl.data
-	local meta = readu8(data, off + 15)
-	local bound = band(meta, 3)
-	if bound == 0 then
-		return false, 0, 0, 0, 0
+	for s = 0, 48, 16 do
+		local off = base + s
+		local meta = readu8(data, off + 15)
+		local bound = band(meta, 3)
+		if bound ~= 0 and readu32(data, off) == hhi and readu32(data, off + 4) == hlo then
+			local mv = readu32(data, off + 8)
+			local sc = readi16(data, off + 12)
+			if sc >= matethresh then
+				sc -= ply
+			elseif sc <= -matethresh then
+				sc += ply
+			end
+			local depth = readu8(data, off + 14)
+			return true, mv, sc, depth, bound
+		end
 	end
-	if readu32(data, off) ~= hhi or readu32(data, off + 4) ~= hlo then
-		return false, 0, 0, 0, 0
-	end
-	local mv = readu32(data, off + 8)
-	local sc = readi16(data, off + 12)
-	if sc >= matethresh then
-		sc -= ply
-	elseif sc <= -matethresh then
-		sc += ply
-	end
-	local depth = readu8(data, off + 14)
-	return true, mv, sc, depth, bound
+	return false, 0, 0, 0, 0
 end
 
 local function store(tbl, hlo, hhi, mv, sc, depth, bound, ply)
-	local off = lshift(band(hlo, tbl.mask), 4)
+	local base = lshift(band(hlo, tbl.mask), 6)
 	local data = tbl.data
-	local oldmeta = readu8(data, off + 15)
-	local oldbound = band(oldmeta, 3)
-	local oldgen = rshift(oldmeta, 2)
-	local olddepth = readu8(data, off + 14)
+	local gen = tbl.gen
 
-	local same = oldbound ~= 0 and readu32(data, off) == hhi and readu32(data, off + 4) == hlo
 	local d = depth
 	if d < 0 then
 		d = 0
@@ -84,22 +81,55 @@ local function store(tbl, hlo, hhi, mv, sc, depth, bound, ply)
 		d = 255
 	end
 
-	if oldbound ~= 0 and oldgen == tbl.gen and bound ~= boundexact then
-		if same then
-			if d < olddepth then
-				if mv ~= 0 and readu32(data, off + 8) == 0 then
-					writeu32(data, off + 8, mv)
-				end
-				return
+	local sameoff = -1
+	local emptyoff = -1
+	local victimoff = base
+	local victimval = 1000000
+
+	for s = 0, 48, 16 do
+		local off = base + s
+		local oldmeta = readu8(data, off + 15)
+		local oldbound = band(oldmeta, 3)
+		if oldbound == 0 then
+			if emptyoff < 0 then
+				emptyoff = off
 			end
-		elseif d + 2 < olddepth then
-			return
+		elseif readu32(data, off) == hhi and readu32(data, off + 4) == hlo then
+			sameoff = off
+			break
+		else
+			local oldgen = rshift(oldmeta, 2)
+			local olddepth = readu8(data, off + 14)
+			local agediff = band(gen - oldgen, 63)
+			local val = olddepth - agediff * 8
+			if val < victimval then
+				victimval = val
+				victimoff = off
+			end
 		end
 	end
 
+	local targetoff
 	local bestmv = mv
-	if same and bestmv == 0 then
-		bestmv = readu32(data, off + 8)
+
+	if sameoff >= 0 then
+		targetoff = sameoff
+		local oldmeta = readu8(data, targetoff + 15)
+		local oldgen = rshift(oldmeta, 2)
+		local olddepth = readu8(data, targetoff + 14)
+		if oldgen == gen and bound ~= boundexact and d < olddepth then
+			if mv ~= 0 and readu32(data, targetoff + 8) == 0 then
+				writeu32(data, targetoff + 8, mv)
+			end
+			return
+		end
+		if bestmv == 0 then
+			bestmv = readu32(data, targetoff + 8)
+		end
+	elseif emptyoff >= 0 then
+		targetoff = emptyoff
+	else
+		targetoff = victimoff
 	end
 
 	local stored = sc
@@ -114,12 +144,12 @@ local function store(tbl, hlo, hhi, mv, sc, depth, bound, ply)
 		stored = -32000
 	end
 
-	writeu32(data, off, hhi)
-	writeu32(data, off + 4, hlo)
-	writeu32(data, off + 8, bestmv)
-	writei16(data, off + 12, stored)
-	writeu8(data, off + 14, d)
-	writeu8(data, off + 15, bor(bound, lshift(tbl.gen, 2)))
+	writeu32(data, targetoff, hhi)
+	writeu32(data, targetoff + 4, hlo)
+	writeu32(data, targetoff + 8, bestmv)
+	writei16(data, targetoff + 12, stored)
+	writeu8(data, targetoff + 14, d)
+	writeu8(data, targetoff + 15, bor(bound, lshift(gen, 2)))
 end
 
 return {

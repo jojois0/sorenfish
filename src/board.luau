@@ -2,6 +2,7 @@
 
 local const = require("./const")
 local zobrist = require("./zobrist")
+local eval = require("./eval")
 
 local band = bit32.band
 local bxor = bit32.bxor
@@ -44,6 +45,10 @@ local ephi = zobrist.ephi
 local sidelo = zobrist.sidelo
 local sidehi = zobrist.sidehi
 
+local mgtable = eval.mgtable
+local egtable = eval.egtable
+local phaseinc = eval.phaseinc
+
 local maxply = 1024
 
 local function newpos()
@@ -58,6 +63,11 @@ local function newpos()
 		ply = 1,
 		hashlo = 0,
 		hashhi = 0,
+		pawnhashlo = 0,
+		pawnhashhi = 0,
+		mg = 0,
+		eg = 0,
+		phase = 0,
 		kingsq = { -1, -1 },
 		plist = { table.create(16, 0), table.create(16, 0) },
 		pcount = { 0, 0 },
@@ -70,6 +80,11 @@ local function newpos()
 		histcapidx = table.create(maxply, 0),
 		histhashlo = table.create(maxply, 0),
 		histhashhi = table.create(maxply, 0),
+		histphlo = table.create(maxply, 0),
+		histphhi = table.create(maxply, 0),
+		histmg = table.create(maxply, 0),
+		histeg = table.create(maxply, 0),
+		histphase = table.create(maxply, 0),
 		histmove = table.create(maxply, 0),
 	}
 end
@@ -82,8 +97,18 @@ local function addpiece(pos, sq, pc)
 	list[cnt] = sq
 	writeu8(pos.pidx, sq, cnt)
 	writeu8(pos.board, sq, pc)
-	if band(pc, 7) == king then
+	local pt = band(pc, 7)
+	if pt == king then
 		pos.kingsq[sidx] = sq
+	end
+	local keyidx = readu8(zpieceidx, pc) * 64 + sqto64(sq) + 1
+	local sign = if sidx == 1 then 1 else -1
+	pos.mg += sign * mgtable[keyidx]
+	pos.eg += sign * egtable[keyidx]
+	pos.phase += phaseinc[pt]
+	if pt == pawn then
+		pos.pawnhashlo = bxor(pos.pawnhashlo, piecelo[keyidx])
+		pos.pawnhashhi = bxor(pos.pawnhashhi, piecehi[keyidx])
 	end
 end
 
@@ -268,10 +293,21 @@ local function makemove(pos, mv)
 	pos.histep[ply] = pos.ep
 	pos.histephash[ply] = pos.ephash
 	pos.histhalfmove[ply] = pos.halfmove
+	pos.histphlo[ply] = pos.pawnhashlo
+	pos.histphhi[ply] = pos.pawnhashhi
+	pos.histmg[ply] = pos.mg
+	pos.histeg[ply] = pos.eg
+	pos.histphase[ply] = pos.phase
 	pos.histmove[ply] = mv
 
 	local hlo = pos.hashlo
 	local hhi = pos.hashhi
+	local phlo = pos.pawnhashlo
+	local phhi = pos.pawnhashhi
+	local mg = pos.mg
+	local eg = pos.eg
+	local phase = pos.phase
+	local sign = if side == white then 1 else -1
 
 	if pos.ephash >= 0 then
 		hlo = bxor(hlo, eplo[pos.ephash + 1])
@@ -294,8 +330,16 @@ local function makemove(pos, mv)
 		end
 
 		local ckey = readu8(zpieceidx, cap) * 64 + sqto64(capsq) + 1
+		local cappt = band(cap, 7)
 		hlo = bxor(hlo, piecelo[ckey])
 		hhi = bxor(hhi, piecehi[ckey])
+		mg += sign * mgtable[ckey]
+		eg += sign * egtable[ckey]
+		phase -= phaseinc[cappt]
+		if cappt == pawn then
+			phlo = bxor(phlo, piecelo[ckey])
+			phhi = bxor(phhi, piecehi[ckey])
+		end
 
 		pos.histcap[ply] = cap
 		pos.histcapidx[ply] = capidx
@@ -304,7 +348,8 @@ local function makemove(pos, mv)
 		pos.histcapidx[ply] = 0
 	end
 
-	local placed = if band(flag, 8) ~= 0 then side + band(flag, 3) + 2 else pc
+	local ispromo = band(flag, 8) ~= 0
+	local placed = if ispromo then side + band(flag, 3) + 2 else pc
 	writeu8(brd, from, 0)
 	writeu8(brd, to, placed)
 
@@ -320,6 +365,16 @@ local function makemove(pos, mv)
 	local tkey = readu8(zpieceidx, placed) * 64 + sqto64(to) + 1
 	hlo = bxor(hlo, piecelo[fkey], piecelo[tkey])
 	hhi = bxor(hhi, piecehi[fkey], piecehi[tkey])
+	mg += sign * (mgtable[tkey] - mgtable[fkey])
+	eg += sign * (egtable[tkey] - egtable[fkey])
+	if ispromo then
+		phase += phaseinc[band(placed, 7)]
+		phlo = bxor(phlo, piecelo[fkey])
+		phhi = bxor(phhi, piecehi[fkey])
+	elseif pt == pawn then
+		phlo = bxor(phlo, piecelo[fkey], piecelo[tkey])
+		phhi = bxor(phhi, piecehi[fkey], piecehi[tkey])
+	end
 
 	if flag == flagcastlek or flag == flagcastleq then
 		local rfrom = if flag == flagcastlek then to + 1 else to - 2
@@ -335,6 +390,8 @@ local function makemove(pos, mv)
 		local rtkey = readu8(zpieceidx, rk) * 64 + sqto64(rto) + 1
 		hlo = bxor(hlo, piecelo[rfkey], piecelo[rtkey])
 		hhi = bxor(hhi, piecehi[rfkey], piecehi[rtkey])
+		mg += sign * (mgtable[rtkey] - mgtable[rfkey])
+		eg += sign * (egtable[rtkey] - egtable[rfkey])
 	end
 
 	local oldcastle = pos.castling
@@ -376,6 +433,11 @@ local function makemove(pos, mv)
 	pos.ply = nextply
 	pos.hashlo = hlo
 	pos.hashhi = hhi
+	pos.pawnhashlo = phlo
+	pos.pawnhashhi = phhi
+	pos.mg = mg
+	pos.eg = eg
+	pos.phase = phase
 	pos.histhashlo[nextply] = hlo
 	pos.histhashhi[nextply] = hhi
 end
@@ -401,6 +463,11 @@ local function unmakemove(pos, mv)
 	pos.halfmove = pos.histhalfmove[prevply]
 	pos.hashlo = pos.histhashlo[prevply]
 	pos.hashhi = pos.histhashhi[prevply]
+	pos.pawnhashlo = pos.histphlo[prevply]
+	pos.pawnhashhi = pos.histphhi[prevply]
+	pos.mg = pos.histmg[prevply]
+	pos.eg = pos.histeg[prevply]
+	pos.phase = pos.histphase[prevply]
 
 	local sidx = rshift(side, 3)
 	local eidx = rshift(enemy, 3)
@@ -550,6 +617,59 @@ local function isdraw50(pos)
 	return pos.halfmove >= 100
 end
 
+local function isinsufficient(pos)
+	local wcnt = pos.pcount[1]
+	local bcnt = pos.pcount[2]
+	local total = wcnt + bcnt
+	if total > 4 then
+		return false
+	end
+	if total == 2 then
+		return true
+	end
+	local brd = pos.board
+	if total == 3 then
+		local list = if wcnt == 2 then pos.plist[1] else pos.plist[2]
+		for i = 1, 2 do
+			local pt = band(readu8(brd, list[i]), 7)
+			if pt ~= king then
+				return pt == knight or pt == bishop
+			end
+		end
+		return false
+	end
+	if wcnt == 2 and bcnt == 2 then
+		local wb = -1
+		local bb = -1
+		local wl = pos.plist[1]
+		for i = 1, 2 do
+			local sq = wl[i]
+			local pt = band(readu8(brd, sq), 7)
+			if pt == bishop then
+				wb = sq
+			elseif pt ~= king then
+				return false
+			end
+		end
+		local bl = pos.plist[2]
+		for i = 1, 2 do
+			local sq = bl[i]
+			local pt = band(readu8(brd, sq), 7)
+			if pt == bishop then
+				bb = sq
+			elseif pt ~= king then
+				return false
+			end
+		end
+		if wb >= 0 and bb >= 0 then
+			local wcol = band(band(wb, 7) + rshift(wb, 4), 1)
+			local bcol = band(band(bb, 7) + rshift(bb, 4), 1)
+			return wcol == bcol
+		end
+	end
+	return false
+end
+
 return {
 	newpos = newpos,
 	addpiece = addpiece,
@@ -565,4 +685,5 @@ return {
 	repcount = repcount,
 	isrepetition = isrepetition,
 	isdraw50 = isdraw50,
+	isinsufficient = isinsufficient,
 }

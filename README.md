@@ -7,8 +7,8 @@ A Stockfish 19-inspired chess engine written in pure Luau (`--!native`) with zer
 ## Features
 
 - **0x88 Board & Legal Movegen**: `buffer`-backed 0x88 board, O(1) piece lists, strict 6-field FEN import/export, direct legal move generation (castling, en passant with horizontal-pin checks, promotions, checkmate, stalemate, 50-move rule, threefold repetition), verified against exact perft counts.
-- **Tapered Evaluation**: Modular PeSTO middlegame/endgame material + piece-square tables, pawn structure (passed, isolated, doubled), bishop pair, open/semi-open/7th-rank rooks, king pawn shield, and endgame mop-up, with custom `evalfn` hook support.
-- **Optimized Search**: Iterative deepening negamax with alpha-beta pruning, aspiration windows, quiescence search with SEE pruning, Static Exchange Evaluation (SEE) capture ordering, 64-bit `bit32` Zobrist hashing, 16-byte packed `buffer` transposition table, MVV-LVA + killers + history move ordering, PVS, Null Move Pruning, Reverse Futility Pruning, Futility Pruning, LMR, check extensions, and clock-aware time management.
+- **Tapered Evaluation**: Incrementally maintained PeSTO material/PSQT and game phase, 256 KB packed `buffer` pawn hash table, pawn structure (passed, connected, isolated, doubled), bishop pair, open/semi-open/7th-rank rooks, pawn-safe piece mobility, king attack zone danger, knight outposts, king pawn shield, insufficient-material draws, and endgame mop-up, with custom `evalfn` hook support.
+- **Optimized Search**: Iterative deepening negamax with alpha-beta pruning, aspiration windows, quiescence search with SEE & delta pruning, Static Exchange Evaluation (SEE) capture ordering & main-search pruning, 64-bit `bit32` Zobrist hashing, 4-slot clustered 16-byte packed `buffer` transposition table, MVV-LVA + killers + countermoves + history gravity/malus move ordering, PVS, Null Move Pruning, Reverse Futility Pruning, Futility Pruning, IIR, LMP, log-table LMR, check extensions, and clock-aware time management.
 - **Opening Book, MultiPV & Strength Limiting**: Lightweight Zobrist-indexed GM opening book (`usebook`), Stockfish-style MultiPV ranked lines, and strength limiting via `skilllevel` (`0–20`) or `limitstrength` + `elo` (`1320–3190`, clamped below `1320`) using Stockfish's cubic Elo curve and `pickbest` candidate noise.
 - **SAN, PGN & UCI Protocol**: Standard Algebraic Notation (`movetosan`, `santomove`), full PGN import/export (`frompgn`, `topgn` with headers, comments, variations, and custom FENs), pure-Luau UCI protocol module (`src/uci.luau`), and a Lune CLI entrypoint (`uci.luau`) for chess GUIs and Cutechess matches.
 
@@ -113,6 +113,7 @@ lune run tests/skill.luau
 lune run tests/m5.luau
 lune run tests/pgn.luau
 lune run tests/uci.luau
+lune run tests/m7.luau
 selene src
 selene tests
 ```
